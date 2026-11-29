@@ -7,6 +7,28 @@ engineering notes are in the [development log](devlog.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- A rest's marks are read: `r8\f`, `r16-\f`, `r4^\p`, a hairpin
+  (`r4\<`, `r4\!`) and `r4_\markup { … }` were dropped, since a rest
+  read only `\fermata`. They are directions at the rest's place now, as
+  a note's are (Joplin's Maple Leaf Rag on Mutopia lost five of its
+  seven dynamics this way). A pitched rest (`c4\rest`) keeps its text
+  too, and a rest's text is written beside it in MusicXML, on its staff.
+- A spacer's dynamics and hairpins are written at its start in MusicXML,
+  not after it: `s2\p` under a voice of quarter notes was a `p` on beat
+  3 (the MusicXML writer emitted a spacer's marks after its `<forward>`
+  or hidden rest).
+- `\set Timing.measurePosition` (or `Score.measurePosition`) is read: the
+  bar lines after it move, as after `\partial`, and a negative position
+  is `\partial`. It was ignored, so a second ending written across a
+  hidden bar line put a piano's hands out of line for the rest of the
+  piece (Beethoven's Für Elise on Mutopia, from bar 12), and a score
+  starting with it began with a full bar.
+- A `\partial` whose bar line falls out of `i64`'s reach (odd
+  denominators near the reader's limits in the meter and the music before
+  it) is dropped; it panicked.
+
 ## [0.6.5] - 2026-11-27
 
 What compiling PDMX's conversion found in the scores LilyPond 2.26 accepts

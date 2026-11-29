@@ -1475,6 +1475,180 @@ forma = { \time 4/4 \key c\major s1*3 }
         assert_eq!(notes[1].lyrics[0].text, "es");
     }
 
+    /// The MusicXML of `src`, from the first `<backup>` on.
+    fn mxml_after_backup(src: &str) -> String {
+        use crate::adapters::ir_to_mxml::IrToMxmlAdapter;
+        use crate::adapters::FromIrAdapter;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let xml = IrToMxmlAdapter::new().convert(&score).unwrap();
+        xml[xml.find("<backup>").expect("two voices")..].to_string()
+    }
+
+    #[test]
+    fn test_spacer_mark_is_written_at_its_start() {
+        // `s2\p`: the p is at beat 1, so it comes before the <forward>
+        // that skips the half note, not after it at beat 3.
+        let xml = mxml_after_backup(r#"{ << { c''4 c'' c'' c'' } \\ { s2\p c'2 } >> }"#);
+        let p = xml
+            .find("<p/>")
+            .or_else(|| xml.find("<p>"))
+            .expect("p written");
+        let fwd = xml.find("<forward>").expect("spacer written as <forward>");
+        assert!(p < fwd, "p after the spacer: {xml}");
+    }
+
+    #[test]
+    fn test_anchored_spacer_mark_is_written_at_its_start() {
+        // A staff of spacers hosting a direction writes them as hidden rests;
+        // the spacer's own mark still goes before its rest.
+        let src = r#"\new PianoStaff << \new Staff { c''1 | c''1 } \new Staff { \clef bass c1 | s2\p\sustainOn s2\sustainOff } >>"#;
+        use crate::adapters::ir_to_mxml::IrToMxmlAdapter;
+        use crate::adapters::FromIrAdapter;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let xml = IrToMxmlAdapter::new().convert(&score).unwrap();
+        let hidden = xml.find("print-object=\"no\"").expect("hidden rest");
+        let p = xml
+            .find("<p/>")
+            .or_else(|| xml.find("<p>"))
+            .expect("p written");
+        assert!(p < hidden, "p after its hidden rest: {xml}");
+    }
+
+    #[test]
+    fn test_marks_on_rests_are_directions() {
+        // A rest's post-events are marks like a note's: `r8\f`, `r16-\f`,
+        // `r^\p`, a hairpin, and markup, placed where they are written.
+        let path = std::path::Path::new("tests/fixtures/ly/marks-on-rests.ly");
+        let score = LyToIrAdapter::new().convert_file(path).unwrap();
+        let ms = &score.parts()[0].measures;
+        let dynamics: Vec<(usize, Frac, String)> = ms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.directions.iter().filter_map(move |d| {
+                    d.dynamic
+                        .as_ref()
+                        .map(|dy| (i, d.offset, dy.sign.as_str().to_string()))
+                })
+            })
+            .collect();
+        let q = |n: i64, d: i64| Ratio::new(n, d);
+        assert_eq!(
+            dynamics,
+            vec![
+                (0, q(0, 1), "f".to_string()),
+                (0, q(1, 4), "f".to_string()),
+                (1, q(0, 1), "p".to_string()),
+            ]
+        );
+        let p = ms[1]
+            .directions
+            .iter()
+            .find(|d| d.dynamic.is_some())
+            .unwrap();
+        assert_eq!(p.placement, crate::ir::articulation::Placement::Above);
+        let wedges: Vec<(usize, String)> = ms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, m)| {
+                m.directions.iter().filter_map(move |d| {
+                    d.wedge
+                        .as_ref()
+                        .map(|w| (i, w.wedge_type.as_str().to_string()))
+                })
+            })
+            .collect();
+        assert_eq!(
+            wedges,
+            vec![(1, "crescendo".to_string()), (2, "stop".to_string())]
+        );
+        let markup = ms[2]
+            .directions
+            .iter()
+            .find(|d| d.dynamic.is_some() || d.text.is_some());
+        assert!(markup.is_some(), "the markup on the rest is lost");
+        assert_eq!(markup.unwrap().offset, q(1, 4));
+    }
+
+    #[test]
+    fn test_rest_text_is_written_at_its_rest() {
+        // Voice 1 has no note at beat 2, so a bar-level direction would fall
+        // to the end of the bar; the rest's text is written beside its rest.
+        use crate::adapters::ir_to_mxml::IrToMxmlAdapter;
+        use crate::adapters::FromIrAdapter;
+        let src = r#"{ << { c''1 } \\ { c'4 r4^"Tempo primo" c'2 } >> }"#;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let xml = IrToMxmlAdapter::new().convert(&score).unwrap();
+        let at = xml.find("Tempo primo").expect("text written");
+        let next = &xml[at..][..xml[at..].find("</note>").unwrap()];
+        assert!(
+            next.contains("<rest") && next.contains("<voice>2</voice>"),
+            "the text is not before voice 2's rest: {next}"
+        );
+    }
+
+    #[test]
+    fn test_rest_text_keeps_its_staff() {
+        // Text on the lower staff's rest is written for that staff, not the
+        // upper one a direction with no <staff> would mean.
+        use crate::adapters::ir_to_mxml::IrToMxmlAdapter;
+        use crate::adapters::FromIrAdapter;
+        let src = r#"\new PianoStaff << \new Staff { c''1 } \new Staff { \clef bass c4 r4_"ad lib." c2 } >>"#;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let xml = IrToMxmlAdapter::new().convert(&score).unwrap();
+        let at = xml.find("ad lib.").expect("text written");
+        let dir = &xml[at..][..xml[at..].find("</direction>").unwrap()];
+        assert!(dir.contains("<staff>2</staff>"), "not on staff 2: {dir}");
+    }
+
+    #[test]
+    fn test_pitched_rest_keeps_its_marks() {
+        let src = r#"{ c''4\rest\p^"dolce" c''4 }"#;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let ds = &score.parts()[0].measures[0].directions;
+        assert!(ds.iter().any(|d| d.dynamic.is_some()), "dynamic lost");
+        assert!(
+            ds.iter()
+                .any(|d| d.text.as_ref().is_some_and(|t| t.text == "dolce")),
+            "text lost"
+        );
+    }
+
+    #[test]
+    fn test_scaled_spacer_marks_are_read_once() {
+        // A spacer reads its marks once, after it is pushed: `s1*7/16\fff`
+        // and `s4*1/2*3\<` each make one mark, not one per spacer.
+        let src = r#"{ \time 2/4 c''2 | << { c''2 | c''2 } \\ { s16 s1*7/16\fff | s4*1/2*3\< s8\! } >> }"#;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let marks: Vec<String> = score.parts()[0]
+            .measures
+            .iter()
+            .flat_map(|m| &m.directions)
+            .filter_map(|d| {
+                d.dynamic
+                    .as_ref()
+                    .map(|dy| dy.sign.as_str().to_string())
+                    .or_else(|| d.wedge.as_ref().map(|w| w.wedge_type.as_str().to_string()))
+            })
+            .collect();
+        assert_eq!(marks, vec!["fff", "crescendo", "stop"]);
+    }
+
+    #[test]
+    fn test_spacer_dynamics_survive() {
+        let src =
+            r#"\score { << \new Staff { c'4 d' e' f' } \new Dynamics { s4\f s\p s\< s\! } >> }"#;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let signs: Vec<String> = score
+            .parts()
+            .iter()
+            .flat_map(|p| &p.measures)
+            .flat_map(|m| &m.directions)
+            .filter_map(|d| d.dynamic.as_ref().map(|dy| dy.sign.as_str().to_string()))
+            .collect();
+        assert_eq!(signs, vec!["f".to_string(), "p".to_string()]);
+    }
+
     #[test]
     fn test_dynamic_after_a_bar_line_is_a_direction_there() {
         let src = r#"{ c'2 r2 \bar "||" \p c'1 }"#;
@@ -4194,5 +4368,183 @@ mod mutopia_reading {
         assert_eq!((time.beats.as_str(), time.beat_type), ("2", 4));
         assert_eq!(measures.len(), 2, "2/4: four quarters are two bars");
         assert_eq!(pitches(src), [72, 74, 76, 77]); // written pitches; MIDI sounds them an octave down
+    }
+}
+
+/// `\set Timing.measurePosition`: where the bar in progress stands, which
+/// moves the bar lines after it, as `\partial` does.
+mod measure_position {
+    use crate::adapters::ly_to_ir::LyToIrAdapter;
+    use crate::adapters::ToIrAdapter;
+    use crate::ir::duration::Frac;
+    use crate::ir::note::VoiceElement;
+    use crate::ir::score::Score;
+
+    fn read(src: &str) -> Score {
+        LyToIrAdapter::new().convert_str(src).expect("reads")
+    }
+
+    /// Each bar of the first part: its longest voice's length.
+    fn bar_lengths(score: &Score) -> Vec<Frac> {
+        score.parts()[0]
+            .measures
+            .iter()
+            .map(|m| {
+                m.voices
+                    .iter()
+                    .map(|v| {
+                        v.elements
+                            .iter()
+                            .map(VoiceElement::metric_duration)
+                            .sum::<Frac>()
+                    })
+                    .max()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Each bar of the first part: each staff's end, from its longest voice.
+    fn staff_ends(score: &Score) -> Vec<Vec<Frac>> {
+        let part = &score.parts()[0];
+        part.measures
+            .iter()
+            .map(|m| {
+                (1..=part.staves.max(1))
+                    .map(|staff| {
+                        m.voices
+                            .iter()
+                            .filter(|v| v.elements.first().is_some_and(|e| e.staff() == staff))
+                            .map(|v| {
+                                v.elements
+                                    .iter()
+                                    .map(VoiceElement::metric_duration)
+                                    .sum::<Frac>()
+                            })
+                            .max()
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn q(n: i64, d: i64) -> Frac {
+        Frac::new(n, d)
+    }
+
+    #[test]
+    fn a_negative_position_leaves_that_much_of_the_bar() {
+        // `-1/4` after one beat of 3/4: one beat left, so the bar is two.
+        let s = read(
+            r"{ \time 3/4 c'4 \set Timing.measurePosition = #(ly:make-moment -1/4) d'4 | e'2. }",
+        );
+        assert_eq!(bar_lengths(&s), vec![q(1, 2), q(3, 4)]);
+        // The same in the two-number form, set in the Score context.
+        let s = read(
+            r"{ \time 3/4 c'4 \set Score.measurePosition = #(ly:make-moment -1 4) d'4 | e'2. }",
+        );
+        assert_eq!(bar_lengths(&s), vec![q(1, 2), q(3, 4)]);
+    }
+
+    #[test]
+    fn a_positive_position_is_how_far_into_the_bar() {
+        // `3/4` after one beat of 4/4: the bar has one beat left.
+        let s =
+            read(r"{ \time 4/4 c'4 \set Score.measurePosition = #(ly:make-moment 3 4) d'4 | e'1 }");
+        assert_eq!(bar_lengths(&s), vec![q(1, 2), q(1, 1)]);
+    }
+
+    #[test]
+    fn a_zero_position_starts_a_bar() {
+        let s = read(r"{ \time 3/4 c'4 \set Timing.measurePosition = #(ly:make-moment 0/4) d'2. }");
+        assert_eq!(bar_lengths(&s), vec![q(1, 4), q(3, 4)]);
+    }
+
+    #[test]
+    fn a_position_at_the_start_is_a_pickup() {
+        let s =
+            read(r"{ \time 3/4 \set Timing.measurePosition = #(ly:make-moment -1/4) c'4 | d'2. }");
+        assert_eq!(bar_lengths(&s), vec![q(1, 4), q(3, 4)]);
+        assert!(
+            s.parts()[0].measures[0].implicit,
+            "the pickup is not counted"
+        );
+    }
+
+    #[test]
+    fn a_position_out_of_reach_is_read_without_a_panic() {
+        for moment in [
+            "1 0",
+            "-1/0",
+            "4294967295 1",
+            "-4294967295 1",
+            "1 4294967295",
+            "4294967295 4294967291",
+            "-4294967295 4294967291",
+        ] {
+            let src = format!(
+                r"{{ \time 3/4 c'4 \set Timing.measurePosition = #(ly:make-moment {moment}) d'4 e'2. f'2. }}"
+            );
+            let score = read(&src);
+            assert!(!score.parts()[0].measures.is_empty(), "{src}");
+        }
+        // A large denominator in the position and in the music before it:
+        // the grid's arithmetic overflowed before the position was bounded.
+        let src = r"{ \time 4294967279/4 c'4*1/4294967273 \set Timing.measurePosition = #(ly:make-moment 1 4294967291) d'4 e'2. }";
+        let _ = LyToIrAdapter::new().convert_str(src);
+    }
+
+    #[test]
+    fn a_bar_line_out_of_reach_is_left_out_without_a_panic() {
+        // Odd denominators just inside the reader's limits, in the meter, a
+        // tuplet, a scaled note and the bar line: the grid's sums passed
+        // `i64`, and `\partial` panicked as the position did.
+        for bar_line in [
+            r"\partial 4*1/16777213",
+            r"\set Timing.measurePosition = #(ly:make-moment 1 16777213)",
+            r"\set Timing.measurePosition = #(ly:make-moment -1 16777213)",
+            r"\set Timing.measurePosition = #(ly:make-moment 16777215 16777216)",
+        ] {
+            let src = format!(
+                r"{{ \time 16777213/4 \tuplet 16777201/4 {{ c'4*1/16777199 }} {bar_line} d'4 {bar_line} e'2. }}"
+            );
+            let _ = LyToIrAdapter::new().convert_str(&src);
+        }
+    }
+
+    #[test]
+    fn a_second_ending_that_sets_the_position_keeps_the_staves_in_line() {
+        // Mutopia's Für Elise (Beethoven, WoO 59, Mutopia-2015/08/18-931),
+        // cut down: the second ending runs across a hidden bar line and
+        // sets the position so the next section starts on a bar line. The
+        // hands were out of line from there on.
+        let s = read(
+            r#"\new PianoStaff <<
+  \new Staff \relative c'' {
+    \time 3/8
+    \repeat volta 2 { \partial 8 e16 dis | e16 b d c a8 }
+    \alternative { { a4 } { a8 \bar "" r16 b \set Timing.measurePosition = #(ly:make-moment -1/8) c16 d } }
+    e8. g,16 f' e | d4.
+  }
+  \new Staff \relative c {
+    \clef bass \time 3/8
+    \repeat volta 2 { \partial 8 r8 | a16 e' a r r8 }
+    \alternative { { a,16 e' a r } { a,16[ e' \bar "" a16] r \set Timing.measurePosition = #(ly:make-moment -1/8) r8 } }
+    c,16 g' c r r8 | g,16 g' b r r8
+  }
+>>"#,
+        );
+        let ends = staff_ends(&s);
+        for (i, bar) in ends.iter().enumerate() {
+            assert!(
+                bar.windows(2).all(|w| w[0] == w[1]),
+                "bar {i}'s staves end at {bar:?}: {ends:?}"
+            );
+        }
+        // The section after the ending starts on a bar line: its two bars
+        // are whole.
+        let lengths = bar_lengths(&s);
+        assert_eq!(lengths[lengths.len() - 2..], [q(3, 8), q(3, 8)]);
     }
 }

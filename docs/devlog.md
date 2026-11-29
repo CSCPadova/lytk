@@ -3,6 +3,133 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-11-28 — `\set Timing.measurePosition`
+
+Mutopia's Für Elise (Beethoven, WoO 59, Mutopia-2015/08/18-931) converted
+with its hands out of line from bar 12 to the end: 43 bars whose staves
+end at different beats. Its first second ending is
+`a'8 \bar "" r16 b' \set Timing.measurePosition = #(ly:make-moment -1/8) c''16 d''`:
+it starts where the first ending stopped, two eighths into a bar, runs
+across a hidden bar line, and sets the position so the next section
+starts on one. The reader dropped every `\set` it didn't name, this one
+too, so the grid kept its anchor; the repeat's bar line cut a bar where
+the source has none, and from there the grid cut the right hand's
+`e''8.` and not the left hand's sixteenths.
+
+- **The event.** `\set Timing.measurePosition` and
+  `\set Score.measurePosition` (any context, as LilyPond's `Timing` is
+  the score's) read `#(ly:make-moment …)` with a sign, in both forms
+  (`-1/8`, `-1 8`), as `Event::MeasurePosition(m)`. A zero denominator is
+  `invalid-ratio`, as for `measureLength`; a term above
+  `MAX_MULTIPLIER`, as a duration multiplier's, or another value is
+  `unsupported-value`, since the bars after it may be misplaced.
+  `parse_ly_make_moment`, which `measureLength` reads, is now
+  `parse_ly_make_moment_signed` with a negative refused.
+- **The grid.** `Grid::build_with` reads it as a bar line at `p - m`,
+  re-anchoring the meter there: a negative `m` is `\partial -m` (a bar
+  line at `p - m`, drawn), a positive one says the bar started `m` ago,
+  and the next line falls at `p - m + bar_len`. At the start, a bar it
+  leaves short is a pickup, as `\partial`'s is.
+- **No overflow.** The grid's sums are checked: a bar line out of
+  `i64`'s reach is left out, and a `\partial` or position whose bar line
+  is out of reach is dropped. Odd denominators just inside the reader's
+  limits (`\time 16777213/4`, `\tuplet 16777201/4 { c'4*1/16777199 }`,
+  then `\partial 4*1/16777213`) panicked in `p + d` and in the meter's
+  lines; `\partial` did so before this change, and the position would
+  have too.
+- **Only bar lines move.** Nothing else reads the event, so no note,
+  rest or mark changes position; the splitter only cuts the same
+  timelines elsewhere.
+
+**Checked against a corpus.** Mutopia (5,655 `.ly` files) and LilyPond's
+`input/regression` (2,211), converted with 0.6.5 and the two fixes
+below, and with this change on them: every file converts, warns and
+fails as before, and 73 of 16,866 outputs changed, every one from a
+source (or an `.ily` it includes) that sets the position; the other
+sources that set it convert as before. In 71 of the 73 every voice's
+notes and lengths, ties merged, are unchanged; in the other two
+(Dvořák's Seventh's scherzo, full score) a bar empty in one voice now
+has its whole-bar rest. Of the 73, 20 had a measure whose staves end at
+different beats before and 5 after, none new. Round-tripped LilyPond →
+LilyPond and compiled with LilyPond 2.26, the 44 sources compile 44
+times (43 before: Bach's `Ich_ruf_zu_dir2` crashed LilyPond).
+
+**Not changed.** `\bar ""` is an explicit bar line, so Für Elise's second
+ending is two short bars (an eighth, then a quarter) where LilyPond
+draws one across the hidden line; the staves agree on them.
+
+## 2026-11-27 — A spacer's marks at its start
+
+`s2\p` in a second voice wrote its `p` on beat 3. The MusicXML writer
+emits a spacer as a `<forward>`, or as a hidden rest when its staff has
+nothing else to hang a direction on (`anchor_spacers_as_rests`), and in
+both branches pushed the spacer first and `rest_direction_elements`
+after it, at its end. A rest's own branch already emits them first.
+Both spacer branches do now.
+
+**Checked against a corpus.** Mutopia (5,655 `.ly` files) and LilyPond's
+`input/regression` (2,211) were converted with 0.6.5 and with this
+change. 16,866 of 16,866 outputs are identical with their
+`<direction>`s taken out, and every file converts, warns and fails as
+before. 4,464 directions moved, in 580 outputs (2,794 hairpins, 1,670
+dynamics), every one from a spacer's end to that spacer's start (or
+across spacers back to back, where identical marks swap places), and
+none was added or lost.
+
+## 2026-11-27 — A rest's marks
+
+Mutopia's Maple Leaf Rag (Joplin, Mutopia-2011/11/13-23) converted to
+MusicXML with 2 of its 7 dynamics: the two `mf`s, which are on chords.
+The other five are on rests (`r8 \f`, `r16-\f`, `r16^\p`, and
+`r16_\markup { \dynamic f \italic "stacc." }`), and nothing warned.
+
+- **Where they went.** `apply_rest_attachments` read only `\fermata`.
+  `Rest` already had `dynamics` and `wedges` as reader scratch, which
+  `hoist` moves into the bar's directions and `attach_dynamic` fills for
+  a dynamic standing alone after a rest, but a rest's own post-events
+  never reached them. It reads them now as `apply_note_attachments`
+  does: `^`/`_` placing the next mark, dynamics (`\f`, `dynamic:` from
+  markup), hairpins, and `text:` markup. A pitched rest copies its
+  note's text as it already copied its dynamics and hairpins.
+- **Spacers keep their own path.** A spacer reads its dynamics,
+  hairpins and fermata after it is pushed (`attach_dynamic`), but the
+  `s1*7/16` branch also called `apply_rest_attachments` on each spacer
+  it pushed. Once that read dynamics, `s1*7/16\fff` made two `fff`s and
+  `s4*1/2*3\<` four crescendos, so that call is gone.
+- **Text.** A rest had nowhere to keep text, so it gains
+  `text_directions`. `hoist` moves it out, `fold_spacer_lanes` makes it
+  directions, and `sink` puts it back on its rest (it used to answer "A
+  rest carries no text"), so the MusicXML writer emits it beside the
+  rest with its staff. Left as a bar-level direction, it was interleaved
+  into the staff's first voice only: under a whole-bar rest in voice 1,
+  `r8^\markup { Tempo primo }` in voice 2 fell to the end of the bar.
+- **The fixture.** `rest-dynamic.ly`, despite its name, puts its `\f` on
+  a note. `marks-on-rests.ly` puts every kind of mark on a rest, and
+  `test_marks_on_rests_are_directions` checks each one's bar, place and
+  placement.
+
+**Checked against a corpus.** Mutopia (5,655 `.ly` files) and LilyPond's
+`input/regression` (2,211) were converted to MusicXML with 0.6.5 and
+with this change, and each pair compared with its `<direction>`s taken
+out: 16,866 of 16,866 outputs are otherwise identical. Every file
+converts, warns and fails as before; no direction 0.6.5 wrote is lost
+or moved; 4,317 are added in 1,202 outputs (1,999 hairpins, 1,065
+dynamics, 1,253 texts), each starting where a rest does, and none
+repeating one already in its voice at its beat. The spacer double read
+and the misplaced text above were both found this way, in a first run
+against 0.6.4, where a seeded sample of 20 changed files also traced
+every added mark to a mark on a rest in the source. Round-tripped
+LilyPond is byte-identical before and after, since `ir_to_ly` writes no
+mark on a rest.
+
+Left as it was: the writer places every dynamic and hairpin below the
+staff (`build_note_direction_elements`), whatever the source says; a
+markup's `\dynamic f` reads as the text "f stacc.", not as a dynamic;
+a markup without braces (`\markup\italic "…"`) and one of glyphs only
+read as nothing, on a note as on a rest; `ir_to_ly` drops a rest's
+marks; and a spacer's marks are written after its `<forward>`, so
+`s2\p` sounds on beat 3, as before (fixed in the entry above).
+
 ## 2026-11-27 — 0.6.5: what LilyPond's own MIDI of Mutopia's scores showed
 
 lilycorpus now releases every score also as MusicXML, ABC and MIDI written
