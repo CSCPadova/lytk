@@ -31,6 +31,7 @@ mod lyrics;
 mod merge;
 mod modifiers;
 mod music;
+mod parallel;
 mod postprocess;
 mod state;
 mod syntax;

@@ -47,6 +47,9 @@ pub(super) enum VarDef {
         /// inside `\relative` can read it again there (see `resolve_variable`),
         /// in the pitch language of its definition.
         block: Option<(usize, usize, PitchLanguage)>,
+        /// A `\parallelMusic` voice: the block deals this many voices, and
+        /// this is the voice's number, from 0.
+        dealt: Option<(usize, usize)>,
     },
     /// Variable contained `\figuremode { ... }` — stores flat stream of entries.
     FiguredBass(Vec<FiguredBassEntry>),
@@ -238,6 +241,8 @@ pub(super) struct WalkState<'src> {
     pub(super) book_header: Vec<(String, String)>,
     /// Above 0 inside `\drummode` music: words are drum names.
     pub(super) drum_mode: u32,
+    /// The `\parallelMusic` block being read, which bar checks split.
+    pub(super) deal: Option<super::parallel::Deal>,
 }
 
 impl<'src> WalkState<'src> {
@@ -304,6 +309,7 @@ impl<'src> WalkState<'src> {
             later_movements: Vec::new(),
             book_header: Vec::new(),
             drum_mode: 0,
+            deal: None,
         }
     }
 
@@ -733,10 +739,11 @@ impl<'src> WalkState<'src> {
         {
             if let Some(VarDef::Music {
                 block: Some((start, end, language)),
+                dealt,
                 ..
             }) = self.definitions.get(name)
             {
-                let (start, end, language) = (*start, *end, *language);
+                let (start, end, language, dealt) = (*start, *end, *language, *dealt);
                 let node = self
                     .root
                     .and_then(|r| r.descendant_for_byte_range(start, end));
@@ -750,7 +757,16 @@ impl<'src> WalkState<'src> {
                     self.var_depth += 1;
                     self.rewalking.push(name.to_string());
                     let outer = std::mem::replace(&mut self.language, language);
-                    super::music::walk_music_block(self, block);
+                    // A `\parallelMusic` voice is its segments of the block;
+                    // a bar check in other music read again splits nothing.
+                    super::parallel::undealt(self, |state| match dealt {
+                        Some((voices, voice)) => {
+                            super::parallel::deal(state, voices, voice, |state| {
+                                super::music::walk_music_block(state, block)
+                            });
+                        }
+                        None => super::music::walk_music_block(state, block),
+                    });
                     self.language = outer;
                     self.rewalking.pop();
                     self.var_depth -= 1;
