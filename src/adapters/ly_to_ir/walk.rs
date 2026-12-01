@@ -761,59 +761,66 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
 /// Walk the children of a single voice branch within `<< \\ >>`.
 ///
 /// `branch_indices` contains indices into `children` for this voice's nodes.
-/// A note or chord standing alone starts where the branch starts, as
-/// LilyPond makes each side of `\\` simultaneous music: in
-/// `<< c'4 d' \\ e'2 >>`, `c'` and `d'` sound together.
+/// LilyPond makes each side of `\\` simultaneous music, so every element on
+/// it starts where the side starts, as a branch of `<< >>` does: in
+/// `<< c'4 d' \\ e'2 >>`, `c'` and `d'` sound together, and in
+/// `<< { e'4 f' } { c'4 d' } \\ { a2 } >>` so do the two blocks. The side
+/// ends where its longest element ends. Pitch and duration go on in the order
+/// written.
 fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &[usize]) {
     let branch: Vec<Node> = branch_indices.iter().map(|&idx| children[idx]).collect();
     let start = state.pos;
     let mut end = start;
+    let lane = state.current_voice_number;
+    let tag = state.voice_tag;
+    let begin_element = |state: &mut WalkState| {
+        state.set_pos(start);
+        state.current_voice_number = lane;
+        state.voice_tag = tag;
+    };
+    let end_element = |state: &mut WalkState, end: &mut Frac| {
+        state.flush_voice();
+        *end = (*end).max(state.pos);
+    };
     let mut bi = 0;
     while bi < branch_indices.len() {
         let ci = branch_indices[bi];
         let child = children[ci];
         match child.kind() {
             "symbol" | "chord" => {
-                state.set_pos(start);
+                begin_element(state);
                 bi = super::music::walk_one(state, &branch, bi).max(bi + 1);
-                state.flush_voice();
-                end = end.max(state.pos);
+                end_element(state, &mut end);
                 continue;
             }
             "named_context" => {
                 let (context, name) = extract_named_context(state, child);
-                // Collect the remaining children indices for context body consumption
-                let remaining: Vec<Node> = branch_indices[bi + 1..]
-                    .iter()
-                    .map(|&idx| children[idx])
-                    .collect();
-                let consumed = walk_context_body(state, &remaining, 0, &context, &name);
+                begin_element(state);
+                let consumed = walk_context_body(state, &branch[bi + 1..], 0, &context, &name);
+                end_element(state, &mut end);
                 bi += 1 + consumed;
                 continue;
             }
             "expression_block" => {
+                begin_element(state);
                 walk_music_block(state, child);
+                end_element(state, &mut end);
             }
             "parallel_music" => {
+                begin_element(state);
                 walk_parallel_music(state, child);
+                end_element(state, &mut end);
             }
             "escaped_word" => {
                 let text = state.text(child).to_string();
-                if text == "\\relative" {
-                    // consume_relative expects a slice; build one from remaining branch nodes
-                    let remaining: Vec<Node> = branch_indices[bi + 1..]
-                        .iter()
-                        .map(|&idx| children[idx])
-                        .collect();
-                    let consumed = consume_relative(state, &remaining, 0);
-                    bi += 1 + consumed;
-                    continue;
-                } else if text == "\\transpose" {
-                    let remaining: Vec<Node> = branch_indices[bi + 1..]
-                        .iter()
-                        .map(|&idx| children[idx])
-                        .collect();
-                    let consumed = consume_transpose(state, &remaining, 0);
+                if text == "\\relative" || text == "\\transpose" {
+                    begin_element(state);
+                    let consumed = if text == "\\relative" {
+                        consume_relative(state, &branch[bi + 1..], 0)
+                    } else {
+                        consume_transpose(state, &branch[bi + 1..], 0)
+                    };
+                    end_element(state, &mut end);
                     bi += 1 + consumed;
                     continue;
                 } else if text == "\\unfoldRepeats" {
@@ -835,13 +842,19 @@ fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &
                         bi += 1;
                     }
                     continue;
-                } else if state.resolve_variable(text.trim_start_matches('\\')) {
-                    // A variable, even one named as a command is (`gitarre =
-                    // << \voiceOne \\ \voiceTwo >>`): the source's own wins.
                 } else {
-                    // A command with its arguments (`\clef bass`, `\repeat
-                    // unfold 4 { … }`): read as a variable, its words were notes.
-                    bi = super::music::handle_escaped_word(state, &branch, bi, &text).max(bi + 1);
+                    begin_element(state);
+                    if state.resolve_variable(text.trim_start_matches('\\')) {
+                        // A variable, even one named as a command is (`gitarre =
+                        // << \voiceOne \\ \voiceTwo >>`): the source's own wins.
+                        bi += 1;
+                    } else {
+                        // A command with its arguments (`\clef bass`, `\repeat
+                        // unfold 4 { … }`): read as a variable, its words were notes.
+                        bi = super::music::handle_escaped_word(state, &branch, bi, &text)
+                            .max(bi + 1);
+                    }
+                    end_element(state, &mut end);
                     continue;
                 }
             }
@@ -849,9 +862,7 @@ fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &
         }
         bi += 1;
     }
-    if state.pos < end {
-        state.set_pos(end);
-    }
+    state.set_pos(end);
 }
 
 /// Walk a `<< ... >>` block that does NOT contain `\\` separators: its children

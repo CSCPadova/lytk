@@ -3,6 +3,52 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-01 — Every element on a side of `\\` starts with the side
+
+The previous entry left one case: braced blocks, contexts and variables on
+one side of `\\` followed one another, though LilyPond's `voicify-list`
+makes each side simultaneous music. Gervasio's mandolin parts on Mutopia
+(gimo-141, gimo-149) write `<<{e'4 fis e} {cis d cis} \\ {a a a}>>`, and
+everything after it came three beats late.
+
+- **The change.** `walk_voice_branch` starts every element where the side
+  starts, in the side's lane and Voice, as `walk_parallel_music_staves`'
+  `begin_branch` does for a branch of `<< >>`, and the side ends where its
+  longest element does. Pitches under `\relative`, and durations, still go
+  on in the order written. A command (`\clef bass`) and a variable each
+  start there too; `\set`, `\override` and `\revert` take no time.
+- **Tests** (`simultaneous_voice_sides` in `ly_to_ir/tests.rs`), each
+  against LilyPond 2.26's MIDI: two blocks, two variables, the same under
+  `\relative`, a `\new Voice` after a block (the shape of the regression
+  test `lyric-combine-nullvoice.ly`), and a block after a note and a
+  command.
+- **Against LilyPond's MIDI** (onset and pitch): Gervasio's gimo-141 and
+  gimo-149 first mandolin parts go from 183 and 395 notes misplaced to
+  none. LilyPond 2.26 compiles gimo-149 once its 2.16 `^|` (staccatissimo)
+  is written `^!`. Both play their `\repeat volta`s twice in LilyPond's MIDI
+  as in lytk's note array, so no `\unfoldRepeats` is needed to compare.
+- **Corpus** (Mutopia and LilyPond's regression tests, 7,866 sources,
+  `dev` against this change): every exit status, warning and output file
+  is the same; 20 sources change. Besides Gervasio and
+  `lyric-combine-nullvoice.ly`, they are one pattern the scan for blocks
+  side by side missed: a block of spacers, or a variable of marks, beside
+  the music on one side, whose length the music used to wait out.
+  Dvořák's 9th (`<< {s2*4 s2*4\ff} { … } \\ { … } >>`, the music eight
+  bars late), Mozart's K. 488 horn and clarinet parts (`<< { s1 s16\solo }
+  { d1~ d4 } \\ … >>`), Tchaikovsky's op. 35 (`<< { bes2. } \\ { f2. } {
+  s4\> s s\! } >>`, a hairpin after the note) and Bach's BWV 36b
+  (`<< \trebKeybA \globalMarksBreaks \\ \trebKeybB >>`, the marks after the
+  music).
+- **`part-combine-3voices.ly`.** lytk still doesn't give `\partCombineUp`
+  and `\partCombineDown` their two arguments, but the arguments are now on
+  one side together, so both start at the side's start, which is how
+  LilyPond plays them: each staff now sounds all three voices from the
+  start.
+- **Not changed.** `\addlyrics` on a side of `\\` is still walked as music
+  (*Good King Wenceslas*); its words now start with the side instead of
+  after it, and the notes LilyPond plays are all still read. A scaled value
+  longer than the rest of its bar is the other known limit.
+
 ## 2026-12-01 — A note or chord alone in `<< >>`
 
 Both `<< >>` walkers (`walk_parallel_music_staves`, and

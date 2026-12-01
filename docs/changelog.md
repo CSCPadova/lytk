@@ -23,6 +23,14 @@ engineering notes are in the [development log](devlog.md).
   before it, in the other side: in `<< { d'16 e' } \\ { g' } >>` the `g'`
   is a sixteenth, as in LilyPond. It took the duration from before the
   block (Bach's BWV 928 on Mutopia, bar 6).
+- Every element on a side of `\\` starts where the side starts, as LilyPond
+  makes each side simultaneous music: in `<< { e'4 fis' e' } { cis' d' cis' }
+  \\ { a a a } >>` the two blocks sound together, and so do a block of
+  spacers and the music beside it (`<< { s1 s4\solo } { d'1~ d'4 } \\ … >>`)
+  or a variable of marks and the music before it (`<< \music \marks \\ …
+  >>`). They followed one another, so the rest of the side, and every bar
+  after the block, came late (Gervasio's mandolin sonatas, Dvořák's 9th
+  and Mozart's K. 488 on Mutopia).
 
 ## [0.6.5] - 2026-11-27
 

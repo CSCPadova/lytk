@@ -4299,3 +4299,79 @@ mod bare_simultaneous_branches {
         );
     }
 }
+
+/// Each side of `\\` is simultaneous music: every element on it starts where
+/// the side starts, and the side ends where its longest element does. The
+/// values are the onsets of LilyPond 2.26's MIDI.
+mod simultaneous_voice_sides {
+    use crate::adapters::ly_to_ir::LyToIrAdapter;
+    use crate::adapters::ToIrAdapter;
+    use crate::ir::lift::lift_to_music;
+    use crate::representations::to_note_array;
+
+    /// Every note as (onset in eighths, MIDI number), sorted.
+    fn played(src: &str) -> Vec<(u32, u8)> {
+        let score = LyToIrAdapter::new().convert_str(src).expect("reads");
+        let mut notes: Vec<(u32, u8)> = to_note_array(&lift_to_music(&score), 2)
+            .notes
+            .iter()
+            .map(|n| (n.onset, n.pitch))
+            .collect();
+        notes.sort_unstable();
+        notes
+    }
+
+    const TOGETHER: [(u32, u8); 10] = [
+        (0, 57),
+        (0, 61),
+        (0, 64),
+        (2, 57),
+        (2, 62),
+        (2, 66),
+        (4, 57),
+        (4, 61),
+        (4, 64),
+        (6, 69),
+    ];
+
+    #[test]
+    fn blocks_on_a_side_start_together() {
+        // Gervasio's mandolin sonatas on Mutopia (gimo-141, gimo-149)
+        assert_eq!(
+            played(r"{ <<{e'4 fis' e'} {cis' d' cis'} \\ {a a a}>> a'4 }"),
+            TOGETHER
+        );
+    }
+
+    #[test]
+    fn variables_on_a_side_start_together() {
+        let src = "one = { e'4 fis' e' }\ntwo = { cis' d' cis' }\n{ << \\one \\two \\\\ { a4 a a } >> a'4 }";
+        assert_eq!(played(src), TOGETHER);
+    }
+
+    #[test]
+    fn pitches_go_on_in_the_order_written() {
+        assert_eq!(
+            played(r"\relative c' { << { e4 fis e } { cis d cis } \\ { a a a } >> a'4 }"),
+            TOGETHER
+        );
+    }
+
+    #[test]
+    fn a_voice_after_a_block_starts_with_it() {
+        // LilyPond's regression test lyric-combine-nullvoice.ly
+        assert_eq!(
+            played(r"{ << { c'4 d' } \new Voice { e'4 f' } \\ { g2 } >> a'4 }"),
+            [(0, 55), (0, 60), (0, 64), (2, 62), (2, 65), (4, 69)]
+        );
+    }
+
+    #[test]
+    fn a_block_after_a_note_and_a_command_starts_with_them() {
+        // the side ends with the block, the longer
+        assert_eq!(
+            played(r"{ << \clef bass e8 { c4 d } \\ g,2 >> f4 }"),
+            [(0, 43), (0, 48), (0, 52), (2, 50), (4, 53)]
+        );
+    }
+}
