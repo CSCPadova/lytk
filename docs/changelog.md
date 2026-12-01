@@ -7,6 +7,30 @@ engineering notes are in the [development log](devlog.md).
 
 ## [Unreleased]
 
+### Added
+
+- `\parallelMusic #'(a b …) { … }` (or `a,b,…`) is read: its bars, split
+  at the bar checks, go to the voices it names in turn, and each name is
+  defined as its voice's bars, as in LilyPond. A later block defines the
+  names again. Durations, and the pitches of a `\relative` inside the
+  block, carry on in the order written; a `\relative` around a voice
+  where it is used goes on from that voice's own bars. It may stand in
+  music too (Alkan's op. 31 defines its voices inside a music variable).
+  The block was read as a movement of its own, its bars one after the
+  other (Debussy's *Clair de lune* on Mutopia). A block without bar
+  checks, or whose voices' bars differ in length, is reported
+  (`parallel-music`), as LilyPond warns. A block names at most 64 voices,
+  and one inside another is not read.
+
+### Fixed
+
+- `name = \other` and `name = \relative c' \other` define `name` as
+  the other variable's music. The value was dropped and read as a
+  movement of its own, so `\name` was unknown where it was used: a part
+  file's `notes = \violinoI` became a movement with no meter and an
+  empty score, and `fagottoII = \fagottoI` left one bassoon out of a
+  `\partcombine` (Mozart's *Magic Flute* on Mutopia).
+
 ## [0.6.5] - 2026-11-27
 
 What compiling PDMX's conversion found in the scores LilyPond 2.26 accepts

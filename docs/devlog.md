@@ -3,6 +3,89 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-11-30 — `\parallelMusic`
+
+Mutopia's *Clair de lune* (Debussy, L. 75, Mutopia-2010/12/21-1778)
+writes its four voices bar by bar in seven `\parallelMusic` blocks, and
+gathers each voice block by block (`rhUp = {\rhUp \relative c'' \rhUpRed}`).
+The reader knew no `\parallelMusic`: each block was a movement of its own,
+its bars one after the other in one voice, and every `\rhUpRed` was an
+unknown command.
+
+- **What LilyPond does.** Its `parallelMusic` (`ly/music-functions-init.ly`)
+  splits music already parsed at its bar checks, deals segment *k* to voice
+  *k* mod *n*, and defines each name as its segments (`ly:parser-define!`,
+  so a later block defines them again; it doesn't append). Parsed already:
+  durations, and the pitches of a `\relative` inside the block, carry on in
+  the order written, across voices. Checked with LilyPond 2.26's
+  `\displayLilyMusic` for every case the tests hold.
+- **Reading a voice.** `parallel::deal` walks the block once per voice and
+  keeps that voice's segments: at a bar check (`parallel::bar_check`) it puts
+  the voice's parts, position and settings (stems, slurs, beaming, the voice
+  number) aside and walks the other voices' segments into nothing, then
+  takes them back. Duration and relative state run on in the order written.
+  Each voice starts from the settings before the block, and the block leaves
+  them as they were.
+- **Relative where used.** A voice is a `VarDef::Music` whose re-read source
+  is the block and the voice (`dealt`), so `\relative c' \rhUpRed` walks the
+  block again for that voice; there, a `\relative` around the block goes on
+  from the voice's own last pitch (it applies to the voice once dealt), one
+  inside it from the last pitch written.
+- **Not split.** A bar check inside a `<< >>` in the block, or in a variable
+  read again, splits nothing (`parallel::undealt`); LilyPond splits those
+  too. No source in the corpus needs it.
+- **Warnings.** `parallel-music`, as LilyPond's two: a block without bar
+  checks defines nothing, and a bar whose voices differ in length is named.
+- **Bounds.** Each voice is a walk of the whole block, so a block names at
+  most 64 voices (`MAX_VOICES`; more is `unsupported-value`, and nothing is
+  defined), a block inside another is not read (`parallel-music`), and every
+  voice's walk and every bar check it passes count against `MAX_ELEMENTS`:
+  64 voices of 10,000 empty bars stop the reading instead of walking 640,000
+  bar checks.
+- **Assignments of a variable.** *Clair de lune* also writes
+  `rhUp = \relative c' \rhUpRed`, which the reader dropped (only a `{ }`
+  block was a value) and then read `\relative c' \rhUpRed` as a movement.
+  `name = \other` now copies the other variable's music, and
+  `name = \relative c' \other` reads it under `\relative`.
+
+**Checked against a corpus.** Mutopia (5,655 `.ly` files) and LilyPond's
+`input/regression` (2,211), converted with `dev` (`de2c15e`) and with this
+change on it: every file exits as before, and 307 of 7,866 sources write
+different MusicXML.
+
+- 17 use `\parallelMusic`: their `unknown-command` warnings are gone, and
+  two of LilyPond's tests now warn `parallel-music` (`make-relative.ly`,
+  whose bars use a music function the file defines, which lytk doesn't
+  evaluate).
+- 290 assign a variable. 277 of them write fewer files (15,702 against
+  16,866): the movements those assignments made are gone, and their music
+  is where the variable is used. Spot-checked: Bach's B minor Mass bassoon
+  part was a movement in 4/4 and an empty score, and is one score in 3/4
+  with the same 781 notes; `fagottoII = \fagottoI` gives the *Magic
+  Flute* aria's `\partcombine` both bassoons. 64 sources now write no notes:
+  files that only define music for a score elsewhere (Dvořák's Seventh's
+  wind parts end with `quoteScoreSgMaClarinettoI = \SgMaClarinettoI`),
+  which LilyPond prints nothing for either.
+
+**Against LilyPond's MIDI.** The notes read, by onset and pitch, against the
+MIDI LilyPond 2.26 writes (older sources through `convert-ly`):
+*Clair de lune*, Grieg's *Hjemkomst*, Chopin's Prelude op. 45 and Alkan's
+op. 31 no. 2 agree, but for unisons and tied notes, which MIDI sounds once,
+and grace notes, which it plays before the beat; Bach's Bourrée BWV 996
+agrees with its repeats written out. Alkan's op. 31 no. 1 has no reference:
+LilyPond 2.26 fails on its own Scheme functions. Two other bugs showed up
+there, both in `dev`, and not changed here:
+
+- A rest drops its duration multiplier: `r8*9/6` is an eighth (notes,
+  `R` and `s` read theirs). *Clair de lune*'s left hand is short by a
+  sixteenth in bars 19 to 23, and from bar 19 on its notes don't line up
+  with LilyPond's. 36 corpus sources have one.
+- A branch of `<< >>` that is a bare note or chord, not a `{ }` block, is
+  dropped: `<<bf2. {s8 <f' bf>4~<f bf>2.}>>` loses its `bf2.` (*Clair de
+  lune*, bar 14), and `<< {a2 gis} \\ <d e>1 >>` its chord (*Hjemkomst*,
+  bars 43 and 44, where under `\relative` the next bars come out an octave
+  low).
+
 ## 2026-11-27 — 0.6.5: what LilyPond's own MIDI of Mutopia's scores showed
 
 lilycorpus now releases every score also as MusicXML, ABC and MIDI written

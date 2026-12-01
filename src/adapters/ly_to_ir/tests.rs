@@ -4196,3 +4196,234 @@ mod mutopia_reading {
         assert_eq!(pitches(src), [72, 74, 76, 77]); // written pitches; MIDI sounds them an octave down
     }
 }
+
+/// `\parallelMusic`: music written bar by bar for several voices, its bars
+/// dealt to the voices it names in turn. Each case's expected music is what
+/// LilyPond 2.26 makes of it (`\displayLilyMusic`).
+mod parallel_music {
+    use crate::adapters::ly_to_ir::LyToIrAdapter;
+    use crate::adapters::ToIrAdapter;
+    use crate::diagnostics::Diagnostic;
+    use crate::ir::duration::Frac;
+    use crate::ir::note::{StemDirection, VoiceElement};
+    use crate::ir::score::Score;
+
+    fn read(src: &str) -> Score {
+        LyToIrAdapter::new().convert_str(src).expect("reads")
+    }
+
+    fn notes(src: &str) -> Vec<crate::ir::note::Note> {
+        read(src)
+            .parts()
+            .iter()
+            .flat_map(|p| &p.measures)
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.elements)
+            .flat_map(VoiceElement::notes)
+            .cloned()
+            .collect()
+    }
+
+    /// The MIDI numbers of every note, in reading order.
+    fn pitches(src: &str) -> Vec<i32> {
+        notes(src).iter().map(|n| n.pitch.midi_number()).collect()
+    }
+
+    fn lengths(src: &str) -> Vec<Frac> {
+        notes(src)
+            .iter()
+            .map(|n| n.duration.actual_duration())
+            .collect()
+    }
+
+    fn warnings(src: &str) -> Vec<Diagnostic> {
+        LyToIrAdapter::new()
+            .read_str(src)
+            .expect("reads")
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "parallel-music")
+            .collect()
+    }
+
+    const BARS: &str = "\\parallelMusic #'(vA vB) { c'4 d' | e'4 f' | g'4 a' | b'4 c'' | }\n";
+
+    #[test]
+    fn its_bars_go_to_the_voices_in_turn() {
+        assert_eq!(pitches(&format!(r"{BARS}{{ \vA }}")), [60, 62, 67, 69]);
+        assert_eq!(pitches(&format!(r"{BARS}{{ \vB }}")), [64, 65, 71, 72]);
+    }
+
+    #[test]
+    fn it_is_no_music_of_its_own() {
+        // The block used to be read as a movement: its bars one after the
+        // other, in one voice.
+        let scores = LyToIrAdapter::new()
+            .convert_str_multi(&format!(r"{BARS}{{ \vA }}"))
+            .unwrap();
+        assert_eq!(scores.len(), 1);
+    }
+
+    #[test]
+    fn the_voices_may_be_a_symbol_list() {
+        let src = "\\parallelMusic vA,vB { c'2 | d' | e'8 | f' | }\n";
+        assert_eq!(pitches(&format!(r"{src}{{ \vA }}")), [60, 64]);
+        assert_eq!(pitches(&format!(r"{src}{{ \vB }}")), [62, 65]);
+    }
+
+    #[test]
+    fn a_duration_carries_on_in_the_order_written() {
+        // d' is a half note, as the c'2 before it in the text; f' an eighth.
+        let src = "\\parallelMusic vA,vB { c'2 | d' | e'8 | f' | }\n";
+        assert_eq!(
+            lengths(&format!(r"{src}{{ \vB }}")),
+            [Frac::new(1, 2), Frac::new(1, 8)]
+        );
+    }
+
+    #[test]
+    fn a_later_block_defines_the_voices_again() {
+        let src = format!("{BARS}\\parallelMusic #'(vA vB) {{ c'4 | d'4 | }}\n{{ \\vA }}");
+        assert_eq!(pitches(&src), [60]);
+    }
+
+    #[test]
+    fn relative_inside_it_goes_on_in_the_order_written() {
+        // The pitches are made relative before the bars are dealt: vB's c''
+        // follows vA's f', and vA's g follows vB's f'''.
+        let src = "\\parallelMusic #'(vA vB) {\n  \\relative c' { c4 d e f | c'' d e f | g a b c | g a b c | }\n}\n";
+        assert_eq!(
+            pitches(&format!(r"{src}{{ \vA }}")),
+            [60, 62, 64, 65, 91, 93, 95, 96]
+        );
+        assert_eq!(
+            pitches(&format!(r"{src}{{ \vB }}")),
+            [84, 86, 88, 89, 91, 93, 95, 96]
+        );
+    }
+
+    #[test]
+    fn relative_where_a_voice_is_used_goes_on_from_its_own_bars() {
+        let src = "\\parallelMusic #'(vA vB) { c4 e | c'4 e | g4 c | g4 c | }\n";
+        // Debussy's Clair de lune assigns each voice under \relative.
+        assert_eq!(
+            pitches(&format!("{src}x = \\relative c' \\vA\n{{ \\x }}")),
+            [60, 64, 67, 72]
+        );
+        assert_eq!(
+            pitches(&format!(r"{src}{{ \relative c'' \vB }}")),
+            [84, 88, 91, 96]
+        );
+    }
+
+    #[test]
+    fn a_voice_collected_block_by_block_keeps_every_block() {
+        // Clair de lune's pattern: each block's voices appended under
+        // \relative to what the blocks before them made.
+        let src = "\\parallelMusic #'(vA vB) { c4 d | e4 f | }\n\
+                   rh = \\relative c' \\vA\n\
+                   \\parallelMusic #'(vA vB) { g4 a | b4 c | }\n\
+                   rh = { \\rh \\relative c'' \\vA }\n\
+                   { \\rh }";
+        assert_eq!(pitches(src), [60, 62, 67, 69]);
+    }
+
+    #[test]
+    fn it_may_stand_in_music() {
+        // Alkan's op. 31 defines its voices inside a music variable, each bar
+        // its own \relative.
+        let src = "music = {\n  \\parallelMusic #'(vA vB) {\n    \\override Staff.TextScript.padding = #0 \\relative c { c4 } |\n    \\override Staff.TextScript.padding = #0 \\relative c { e4 } |\n  }\n}\n";
+        assert_eq!(pitches(&format!(r"{src}{{ \vA }}")), [48]);
+        assert_eq!(pitches(&format!(r"{src}{{ \vB }}")), [52]);
+    }
+
+    #[test]
+    fn a_voices_settings_are_its_own() {
+        let src = "\\parallelMusic #'(vA vB) { \\stemUp c'4 | d'4 | e'4 | f'4 | }\n";
+        let stems = |var: &str| -> Vec<Option<StemDirection>> {
+            notes(&format!("{src}{{ \\{var} }}"))
+                .iter()
+                .map(|n| n.stem_direction)
+                .collect()
+        };
+        assert_eq!(stems("vA"), [Some(StemDirection::Up); 2]);
+        assert_eq!(stems("vB"), [None, None]);
+    }
+
+    #[test]
+    fn an_assignment_of_a_variable_is_that_variable() {
+        // `y = \vA` and `y = \relative c' \vA` define y; neither is a
+        // movement of its own.
+        let src = format!("{BARS}y = \\vA\nz = \\relative c' \\vB\n{{ \\y \\z }}");
+        let scores = LyToIrAdapter::new().convert_str_multi(&src).unwrap();
+        assert_eq!(scores.len(), 1);
+        // vB's octave marks under \relative climb, as in LilyPond.
+        assert_eq!(pitches(&src), [60, 62, 67, 69, 76, 89, 107, 132]);
+    }
+
+    #[test]
+    fn without_bar_checks_it_defines_nothing() {
+        let src = "\\parallelMusic #'(vA vB) { c'4 d' }\n";
+        assert_eq!(warnings(src).len(), 1, "{:?}", warnings(src));
+        let reading = LyToIrAdapter::new()
+            .read_str(&format!(r"{src}{{ \vA }}"))
+            .unwrap();
+        assert!(
+            reading
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "unknown-command"),
+            "{:?}",
+            reading.diagnostics
+        );
+    }
+
+    #[test]
+    fn more_voices_than_the_reader_takes_define_nothing() {
+        let names: Vec<String> = (0..65).map(|i| format!("v{}", "x".repeat(i + 1))).collect();
+        let src = format!("\\parallelMusic #'({}) {{ c'4 | }}\n", names.join(" "));
+        let reading = LyToIrAdapter::new().read_str(&src).unwrap();
+        assert!(
+            reading
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "unsupported-value"),
+            "{:?}",
+            reading.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_block_inside_another_is_not_read() {
+        let src =
+            "\\parallelMusic #'(vA vB) { \\parallelMusic #'(wA wB) { c'4 | d'4 | } e'4 | f'4 | }\n";
+        assert_eq!(warnings(src).len(), 1, "{:?}", warnings(src));
+        assert_eq!(pitches(&format!(r"{src}{{ \vA }}")), [64]);
+    }
+
+    #[test]
+    fn every_voices_walk_counts_against_the_reading_bound() {
+        // 64 voices of 10,000 bars: each voice's walk passes every bar
+        // check, so the reading stops at its bound rather than walking on.
+        let names: Vec<String> = (0..64).map(|i| format!("v{}", "x".repeat(i + 1))).collect();
+        let src = format!(
+            "\\parallelMusic #'({}) {{ {} }}\n",
+            names.join(" "),
+            "| ".repeat(10_000)
+        );
+        let started = std::time::Instant::now();
+        assert!(LyToIrAdapter::new().read_str(&src).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn bars_of_different_lengths_are_reported() {
+        assert_eq!(
+            warnings("\\parallelMusic #'(vA vB) { c'4 d' | e'4 | }\n").len(),
+            1
+        );
+        assert!(warnings(BARS).is_empty());
+        // The last bars may be short, if all are.
+        assert!(warnings("\\parallelMusic #'(vA vB) { c'4 d' | e'4 f' | g'4 | a'4 }\n").is_empty());
+    }
+}
