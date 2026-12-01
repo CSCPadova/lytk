@@ -3,6 +3,61 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-01 — A note or chord alone in `<< >>`
+
+Both `<< >>` walkers (`walk_parallel_music_staves`, and
+`walk_voice_branch` for a block with `\\`) read blocks, contexts and
+commands, and passed over anything else: a `symbol` or `chord` child was
+dropped with its duration. Mutopia's *Clair de lune* loses a bass note in
+bar 14 (`<<bf2. {s8 <f' bf>4~<f bf>2.}>>`), and Grieg's *Hjemkomst* a
+chord in bars 43–44 (`<< {a2 gis} \\ <d e>1 >>`), after which `\relative`
+went on from the wrong note and the next bars came out an octave low.
+
+- **What LilyPond does** (2.26, `\displayMusic` and
+  `scm/music-functions.scm`'s `voicify-list`): the block keeps its
+  elements in order, `\\` among them, and `voicify-list` makes each side
+  simultaneous music in a voice of its own. So in `<< c'4 d' \\ e'2 >>`
+  the `c'` and `d'` sound together. Pitches under `\relative`, and
+  durations, go on in the order written, across sides.
+- **Reading them.** In a block without `\\`, a note or chord is a branch
+  of its own (`music::walk_one` from the block's start), as a braced one
+  is. On a side of `\\`, it starts where the side starts, and the side
+  ends where its longest element does.
+- **A command on a side of `\\`.** The voice walker read every other
+  escaped word as a variable, so `\clef bass` was an unknown command and
+  the clef was lost, and `\repeat unfold 2 { c'8 }` played once. It now goes through `music::handle_escaped_word`, as the
+  other walker does, after looking the name up as a variable: Bach's
+  BWV 1087 canons define `voiceOne` and `voiceTwo`, and the source's own
+  variable wins, as in LilyPond. The walk passes the whole side, so a
+  command's word (`\omit DynamicText`) keeps the node before it and isn't
+  taken for a note.
+- **Durations across `\\`.** The voice walker reset each side to the
+  duration before the block. LilyPond goes on in the order written:
+  `{ c'4 << { d'8 e' } \\ { g' } >> f' g' }` makes `g'`, `f'` and the last
+  `g'` eighths. Nothing showed it while a bare chord was dropped; Bach's
+  BWV 928, bar 6 (`<< {c'16 … bes} \\ {<g c,>} >>`), now depends on it.
+- **Corpus** (Mutopia and LilyPond's regression tests, 7,866 sources,
+  `dev` against this change): every exit status is the same; 281 sources
+  change (996 outputs); 5,985 notes are gained and none lost; one
+  regression test (`instrument-name-system-start-delimiter.ly`, two scores
+  of `<< R1 R >>`) now writes its second score. New `unrecognized-token`
+  warnings come from notes now read: a part file converted without the
+  file that sets its language (Corelli, op. 6), a template with
+  placeholders (Haydn, op. 76), English names lytk doesn't know
+  (`bflat`, Tchaikovsky), and `\viola.I`.
+- **Against LilyPond's MIDI** (onset and pitch, unisons and ties allowed
+  for), each changed source with one score that LilyPond 2.26 compiles:
+  without repeats, 116 sources, 73 closer, 40 the same and 3 further,
+  with 54 matching exactly (5 before); with repeats, unfolded on both
+  sides, 50 sources, 32 closer, 11 the same and 7 further, 19 exact
+  (3 before). Bach's BWV 928 goes from 511 notes missing to none,
+  *Hjemkomst* from 25 to none. Each of the 10 further already disagreed
+  with LilyPond before the notes that changed; where checked (Haydn's
+  Hob. XVI:27 trio, Handel's Aylesford menuet, *La traviata*), the
+  construct now reads as `\displayLilyMusic` prints it.
+- **Not changed.** Braced blocks on one side of `\\` still follow one
+  another (`<< {a'4} {c''4} \\ e'2 >>`); LilyPond plays them together.
+
 ## 2026-11-27 — 0.6.5: what LilyPond's own MIDI of Mutopia's scores showed
 
 lilycorpus now releases every score also as MusicXML, ABC and MIDI written

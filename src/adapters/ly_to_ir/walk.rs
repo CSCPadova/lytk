@@ -704,7 +704,6 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
     let saved_in_relative = state.in_relative;
     let saved_stem_direction = state.stem_direction;
     let saved_voice_number = state.current_voice_number;
-    let saved_last_duration = state.last_duration.clone();
     let saved_tuplet_stack = state.tuplet_stack.clone();
     let saved_auto_beam_off = state.auto_beam_off;
     let saved_voice_tag = state.voice_tag;
@@ -728,6 +727,8 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
         // Only the first voice resets to saved_prev_pitch; subsequent voices
         // continue from the previous voice's ending pitch. This matches
         // python-ly / quickly's left-to-right sequential processing.
+        // Durations carry on in the order written too: in
+        // `<< { d'16 e' } \\ { g' } >>` the g' is a sixteenth.
         if voice_idx == 0 {
             state.prev_pitch = saved_prev_pitch;
         }
@@ -735,7 +736,6 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
         state.in_relative = saved_in_relative;
         state.stem_direction = saved_stem_direction;
         state.current_voice_number = u8::try_from(voice_idx + 1).unwrap_or(u8::MAX);
-        state.last_duration = saved_last_duration.clone();
         state.tuplet_stack = saved_tuplet_stack.clone();
         state.auto_beam_off = saved_auto_beam_off;
         // Each branch is a new Voice (LilyPond's "1", "2", …).
@@ -761,12 +761,25 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
 /// Walk the children of a single voice branch within `<< \\ >>`.
 ///
 /// `branch_indices` contains indices into `children` for this voice's nodes.
+/// A note or chord standing alone starts where the branch starts, as
+/// LilyPond makes each side of `\\` simultaneous music: in
+/// `<< c'4 d' \\ e'2 >>`, `c'` and `d'` sound together.
 fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &[usize]) {
+    let branch: Vec<Node> = branch_indices.iter().map(|&idx| children[idx]).collect();
+    let start = state.pos;
+    let mut end = start;
     let mut bi = 0;
     while bi < branch_indices.len() {
         let ci = branch_indices[bi];
         let child = children[ci];
         match child.kind() {
+            "symbol" | "chord" => {
+                state.set_pos(start);
+                bi = super::music::walk_one(state, &branch, bi).max(bi + 1);
+                state.flush_voice();
+                end = end.max(state.pos);
+                continue;
+            }
             "named_context" => {
                 let (context, name) = extract_named_context(state, child);
                 // Collect the remaining children indices for context body consumption
@@ -822,16 +835,22 @@ fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &
                         bi += 1;
                     }
                     continue;
+                } else if state.resolve_variable(text.trim_start_matches('\\')) {
+                    // A variable, even one named as a command is (`gitarre =
+                    // << \voiceOne \\ \voiceTwo >>`): the source's own wins.
                 } else {
-                    let var_name = text.trim_start_matches('\\');
-                    if !state.resolve_variable(var_name) {
-                        state.unread_command(child, var_name);
-                    }
+                    // A command with its arguments (`\clef bass`, `\repeat
+                    // unfold 4 { … }`): read as a variable, its words were notes.
+                    bi = super::music::handle_escaped_word(state, &branch, bi, &text).max(bi + 1);
+                    continue;
                 }
             }
             _ => {}
         }
         bi += 1;
+    }
+    if state.pos < end {
+        state.set_pos(end);
     }
 }
 
@@ -866,6 +885,15 @@ fn walk_parallel_music_staves(state: &mut WalkState, children: &[Node]) {
                 let (context, name) = extract_named_context(state, child);
                 begin_branch(state);
                 i = walk_context_body(state, children, i + 1, &context, &name);
+                state.flush_voice();
+                end = end.max(state.pos);
+                continue;
+            }
+            "symbol" | "chord" => {
+                // A note or chord alone is a branch too (`<< bes2. { … } >>`,
+                // `<< c4 e g >>`); pitch and duration go on in the order written.
+                begin_branch(state);
+                i = super::music::walk_one(state, children, i).max(i + 1);
                 state.flush_voice();
                 end = end.max(state.pos);
                 continue;

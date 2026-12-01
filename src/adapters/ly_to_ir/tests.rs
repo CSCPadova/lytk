@@ -4196,3 +4196,106 @@ mod mutopia_reading {
         assert_eq!(pitches(src), [72, 74, 76, 77]); // written pitches; MIDI sounds them an octave down
     }
 }
+
+/// A note or chord standing alone as a branch of `<< >>` is music, as a
+/// braced one is. The values are what LilyPond 2.26's `\displayLilyMusic`
+/// prints.
+mod bare_simultaneous_branches {
+    use crate::adapters::ly_to_ir::LyToIrAdapter;
+    use crate::adapters::ToIrAdapter;
+    use crate::ir::lift::lift_to_music;
+    use crate::representations::to_note_array;
+
+    /// Every note as (onset in eighths, MIDI number), sorted.
+    fn played(src: &str) -> Vec<(u32, u8)> {
+        let score = LyToIrAdapter::new().convert_str(src).expect("reads");
+        to_note_array(&lift_to_music(&score), 2)
+            .notes
+            .iter()
+            .map(|n| (n.onset, n.pitch))
+            .collect()
+    }
+
+    #[test]
+    fn a_note_beside_a_block_is_read() {
+        // Debussy's Clair de lune on Mutopia, bar 14: the left hand's B♭
+        assert_eq!(
+            played(r"\relative c' { \time 9/8 << bes2. { s8 <f' bes>4 <f bes>2. } >> c4. }"),
+            [(0, 58), (1, 65), (1, 70), (3, 65), (3, 70), (9, 60)]
+        );
+    }
+
+    #[test]
+    fn a_chord_as_a_voice_is_read_and_moves_the_relative_pitch() {
+        // Grieg's Hjemkomst on Mutopia, bars 43–44: the b after the block
+        // goes on from the chord's d (b,), not from gis (b)
+        assert_eq!(
+            played(r"\relative c' { << { a2 gis } \\ <d e>1 >> b }"),
+            [(0, 50), (0, 52), (0, 57), (4, 56), (8, 47)]
+        );
+        assert_eq!(
+            played(r"\relative c' { << <c e>4 \\ g8 >> a }"),
+            [(0, 55), (0, 60), (0, 64), (2, 57)]
+        );
+    }
+
+    #[test]
+    fn a_command_in_a_voice_takes_its_arguments() {
+        // `bass` and `unfold` are the commands' words, not notes, nor is a
+        // grob's name after `\omit`
+        let src = r"{ << \clef bass c4 \\ e4 >> << \repeat unfold 2 c'8 \\ e'4 >> }";
+        assert_eq!(played(src), [(0, 48), (0, 52), (2, 60), (2, 64), (3, 60)]);
+        for src in [
+            src,
+            r"<< \temporary \omit DynamicText { c'4 } \\ { e'4 } >>",
+        ] {
+            let diagnostics = LyToIrAdapter::new()
+                .read_str(src)
+                .expect("reads")
+                .diagnostics;
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn a_variable_named_as_a_command_is_the_variable() {
+        // Bach's BWV 1087 canons on Mutopia name their voices so
+        let src = "voiceOne = { c'4 d' }\nvoiceTwo = { e'2 }\n{ << \\voiceOne \\\\ \\voiceTwo >> }";
+        assert_eq!(played(src), [(0, 60), (0, 64), (2, 62)]);
+    }
+
+    #[test]
+    fn a_voice_takes_the_duration_written_before_it() {
+        // Bach's BWV 928 on Mutopia, bar 6: the chord takes the eighth before
+        // it, not the quarter before the block, and so does the music after
+        assert_eq!(
+            played(r"{ c'4 << { d'8 e' } \\ <g' c''> >> f' g' }"),
+            [
+                (0, 60),
+                (2, 62),
+                (2, 67),
+                (2, 72),
+                (3, 64),
+                (4, 65),
+                (5, 67)
+            ]
+        );
+        assert_eq!(
+            played(r"{ c'4 << { d'8 e' } \\ { g' } >> f' g' }"),
+            [(0, 60), (2, 62), (2, 67), (3, 64), (4, 65), (5, 67)]
+        );
+    }
+
+    #[test]
+    fn notes_alone_sound_together_in_the_order_written() {
+        // each takes the last duration and goes on from the last pitch
+        assert_eq!(
+            played(r"\relative c' { << c4 e g >> c }"),
+            [(0, 60), (0, 64), (0, 67), (2, 72)]
+        );
+        assert_eq!(
+            played(r"\relative c' { << { c4 } e8 >> g }"),
+            [(0, 60), (0, 64), (2, 67)]
+        );
+    }
+}
