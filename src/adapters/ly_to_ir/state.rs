@@ -243,6 +243,9 @@ pub(super) struct WalkState<'src> {
     pub(super) drum_mode: u32,
     /// The `\parallelMusic` block being read, which bar checks split.
     pub(super) deal: Option<super::parallel::Deal>,
+    /// `\parallelMusic` blocks being read, one inside the other (variables
+    /// read again inside one too), against nesting them.
+    pub(super) dealing: u32,
 }
 
 impl<'src> WalkState<'src> {
@@ -310,6 +313,7 @@ impl<'src> WalkState<'src> {
             book_header: Vec::new(),
             drum_mode: 0,
             deal: None,
+            dealing: 0,
         }
     }
 

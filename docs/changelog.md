@@ -19,7 +19,8 @@ engineering notes are in the [development log](devlog.md).
   The block was read as a movement of its own, its bars one after the
   other (Debussy's *Clair de lune* on Mutopia). A block without bar
   checks, or whose voices' bars differ in length, is reported
-  (`parallel-music`), as LilyPond warns.
+  (`parallel-music`), as LilyPond warns. A block names at most 64 voices,
+  and one inside another is not read.
 
 ### Fixed
 

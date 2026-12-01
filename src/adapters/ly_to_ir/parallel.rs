@@ -22,6 +22,10 @@ use crate::ir::pitch::Pitch;
 use super::state::{PartBuild, VarDef, WalkState};
 use super::walk::{capture_variable, enter_assignment, walk_body};
 
+/// Most voices one block may name. Each is a walk of the whole block, so
+/// the bound keeps a block's reading linear in its size; scores name a few.
+pub(super) const MAX_VOICES: usize = 64;
+
 /// A `\parallelMusic` block being read for one of its voices.
 pub(super) struct Deal {
     voices: usize,
@@ -100,6 +104,7 @@ pub(super) fn deal<R>(
     walk: impl FnOnce(&mut WalkState) -> R,
 ) -> (R, Dealt) {
     let outer = state.deal.take();
+    state.dealing += 1;
     let mut deal = Deal {
         voices,
         keep,
@@ -116,6 +121,7 @@ pub(super) fn deal<R>(
     let result = walk(state);
     let mut deal = state.deal.take().expect("the block's deal");
     state.deal = outer;
+    state.dealing -= 1;
     if deal.away.is_some() {
         come_back(state, &mut deal);
     } else {
@@ -144,6 +150,11 @@ pub(super) fn undealt<R>(state: &mut WalkState, walk: impl FnOnce(&mut WalkState
 /// A bar check: in a `\parallelMusic` block, the next segment starts, and
 /// the next voice's.
 pub(super) fn bar_check(state: &mut WalkState) {
+    // Every voice's walk passes every bar check: each counts against the
+    // reading's bound, so many voices of many bars stop it.
+    if state.deal.is_none() || !state.spend(1) {
+        return;
+    }
     let Some(mut deal) = state.deal.take() else {
         return;
     };
@@ -209,6 +220,27 @@ pub(super) fn consume_parallel_music(state: &mut WalkState, children: &[Node], i
         state.unread_command(word, "parallelMusic");
         return i;
     }
+    if state.dealing > 0 {
+        // LilyPond reads one inside another; no score does, and each would
+        // multiply the walks of the block around it.
+        state.warn(
+            word,
+            "parallel-music",
+            "`\\parallelMusic` inside another: not read".to_string(),
+        );
+        return music_end(state, children, body);
+    }
+    if names.len() > MAX_VOICES {
+        state.warn(
+            word,
+            "unsupported-value",
+            format!(
+                "`\\parallelMusic` with {} voices, more than {MAX_VOICES}: not read",
+                names.len()
+            ),
+        );
+        return music_end(state, children, body);
+    }
     // A block of plain music is read again for a voice used inside
     // `\relative`; one under its own `\relative` keeps its pitches.
     let block = children
@@ -223,6 +255,9 @@ pub(super) fn consume_parallel_music(state: &mut WalkState, children: &[Node], i
     // as they were: the block is no music.
     let before = Settings::of(state);
     for voice in 0..names.len() {
+        if !state.spend(1) {
+            return next;
+        }
         before.restore(state);
         let (mut def, (end, dealt)) = capture_variable(state, false, block, |state| {
             enter_assignment(state, None);
@@ -305,4 +340,22 @@ fn voice_names(state: &WalkState, children: &[Node], at: &mut usize) -> Vec<Stri
         }
     }
     names
+}
+
+/// The index after the music at `children[at]` (a block, or `\relative`,
+/// `\fixed` and the like with theirs), without reading it.
+fn music_end(state: &WalkState, children: &[Node], mut at: usize) -> usize {
+    while let Some(n) = children.get(at) {
+        at += 1;
+        if n.kind() == "expression_block" {
+            return at;
+        }
+        let modifier = n.kind() == "escaped_word"
+            && matches!(state.text(*n), "\\relative" | "\\fixed" | "\\transpose");
+        let argument = matches!(n.kind(), "symbol" | "punctuation" | "comment");
+        if !modifier && !argument {
+            return at - 1;
+        }
+    }
+    at
 }

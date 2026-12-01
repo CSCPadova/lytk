@@ -36,6 +36,12 @@ unknown command.
   too. No source in the corpus needs it.
 - **Warnings.** `parallel-music`, as LilyPond's two: a block without bar
   checks defines nothing, and a bar whose voices differ in length is named.
+- **Bounds.** Each voice is a walk of the whole block, so a block names at
+  most 64 voices (`MAX_VOICES`; more is `unsupported-value`, and nothing is
+  defined), a block inside another is not read (`parallel-music`), and every
+  voice's walk and every bar check it passes count against `MAX_ELEMENTS`:
+  64 voices of 10,000 empty bars stop the reading instead of walking 640,000
+  bar checks.
 - **Assignments of a variable.** *Clair de lune* also writes
   `rhUp = \relative c' \rhUpRed`, which the reader dropped (only a `{ }`
   block was a value) and then read `\relative c' \rhUpRed` as a movement.

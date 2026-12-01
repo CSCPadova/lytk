@@ -4379,6 +4379,44 @@ mod parallel_music {
     }
 
     #[test]
+    fn more_voices_than_the_reader_takes_define_nothing() {
+        let names: Vec<String> = (0..65).map(|i| format!("v{}", "x".repeat(i + 1))).collect();
+        let src = format!("\\parallelMusic #'({}) {{ c'4 | }}\n", names.join(" "));
+        let reading = LyToIrAdapter::new().read_str(&src).unwrap();
+        assert!(
+            reading
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "unsupported-value"),
+            "{:?}",
+            reading.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_block_inside_another_is_not_read() {
+        let src =
+            "\\parallelMusic #'(vA vB) { \\parallelMusic #'(wA wB) { c'4 | d'4 | } e'4 | f'4 | }\n";
+        assert_eq!(warnings(src).len(), 1, "{:?}", warnings(src));
+        assert_eq!(pitches(&format!(r"{src}{{ \vA }}")), [64]);
+    }
+
+    #[test]
+    fn every_voices_walk_counts_against_the_reading_bound() {
+        // 64 voices of 10,000 bars: each voice's walk passes every bar
+        // check, so the reading stops at its bound rather than walking on.
+        let names: Vec<String> = (0..64).map(|i| format!("v{}", "x".repeat(i + 1))).collect();
+        let src = format!(
+            "\\parallelMusic #'({}) {{ {} }}\n",
+            names.join(" "),
+            "| ".repeat(10_000)
+        );
+        let started = std::time::Instant::now();
+        assert!(LyToIrAdapter::new().read_str(&src).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
     fn bars_of_different_lengths_are_reported() {
         assert_eq!(
             warnings("\\parallelMusic #'(vA vB) { c'4 d' | e'4 | }\n").len(),
