@@ -7,6 +7,13 @@ engineering notes are in the [development log](devlog.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- A rest takes its duration multiplier: `r8*3/2` lasts a dotted eighth,
+  and a rest with no duration after it lasts as long, as after a note.
+  The multiplier was dropped, so every note after the rest came early
+  (Debussy's *Clair de lune* on Mutopia, bars 19–23).
+
 ## [0.6.5] - 2026-11-27
 
 What compiling PDMX's conversion found in the scores LilyPond 2.26 accepts

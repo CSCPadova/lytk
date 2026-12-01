@@ -3,6 +3,30 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-01 — A rest's duration multiplier
+
+`handle_symbol`'s `r` arm read a rest's duration but not the `*N/M` after
+it, which the `R` and `s` arms, notes, chords and `q` all read. The
+multiplier's tokens were then skipped, so `r8*9/6` lasted an eighth and
+everything after it in the voice came early. Mutopia's *Clair de lune*
+writes it five times in bars 19–23.
+
+- **The fix.** The rest scales its duration and, as a note does, makes it
+  the duration a durationless note or rest after it takes: LilyPond 2.26
+  reads `{ r8*3/2 r }` as two rests of `(ly:make-duration 3 0 3/2)`. An
+  integer multiplier scales too (`r4*3` is one rest of three quarters);
+  only `R` and `s` repeat for one.
+- **Corpus** (Mutopia and LilyPond's regression tests, 7,866 sources, `dev`
+  against this change): every exit status and every list of outputs is
+  the same, and 52 sources change, each holding or including a scaled
+  rest. *Clair de lune* against LilyPond's MIDI, by onset and pitch, with
+  `\parallelMusic` read (#26): 1,104 notes missing before, 2 after (a
+  grace note, which MIDI plays before the beat, and the bass note of bar
+  14, fixed separately).
+- **Not changed.** A scaled value longer than the bar left (`r\breve*2` in
+  4/2, as `c'\breve*2`) stays one element in its first bar and leaves the
+  next bar empty, as notes already did.
+
 ## 2026-11-27 — 0.6.5: what LilyPond's own MIDI of Mutopia's scores showed
 
 lilycorpus now releases every score also as MusicXML, ABC and MIDI written
