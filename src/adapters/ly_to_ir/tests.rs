@@ -3349,6 +3349,34 @@ middle = { \inner e' f' }
         );
     }
 
+    #[test]
+    fn rest_takes_its_duration_scale() {
+        // `r8*3/2` lasts a dotted eighth, and, as after a note, a
+        // durationless rest after it inherits the factor: LilyPond 2.26
+        // reads `{ r8*3/2 r }` as two rests of (ly:make-duration 3 0 3/2).
+        let adapter = LyToIrAdapter::new();
+        let score = adapter
+            .convert_str(r#"{ \time 9/8 r8*3/2 r c'8 d'4. e'4. }"#)
+            .unwrap();
+        let part = &score.parts()[0];
+        assert_eq!(part.measures.len(), 1, "the five fill one 9/8 bar");
+        let durations: Vec<Frac> = part.measures[0].voices[0]
+            .elements
+            .iter()
+            .map(VoiceElement::metric_duration)
+            .collect();
+        assert_eq!(
+            durations,
+            vec![
+                Frac::new(3, 16),
+                Frac::new(3, 16),
+                Frac::new(1, 8),
+                Frac::new(3, 8),
+                Frac::new(3, 8),
+            ]
+        );
+    }
+
     /// `q` repeats the previous chord's pitches with a fresh duration.
     #[test]
     fn test_chord_repeat_q() {
