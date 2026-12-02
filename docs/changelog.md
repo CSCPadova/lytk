@@ -81,8 +81,11 @@ engineering notes are in the [development log](devlog.md).
   the same voice. It was ignored, so every cross-staff note stayed on its
   voice's own staff (Debussy's *Clair de lune* on Mutopia defines `\cu`
   and `\cl` for it). A staff of spacers that a `\change` names is a
-  staff, not folded away, and a voice is written with the staff most of
-  its bar is on. A name no staff of the group has is reported
+  staff, not folded away, and in MusicXML and MIDI a voice is written
+  with the staff most of its bar is on. The LilyPond writer writes no
+  `\change` yet: a voice whose notes cross staves in a bar is written on
+  the staff it is on most of the piece, where LilyPond plays its
+  dynamics. A name no staff of the group has is reported
   (`change-staff`), and the music stays where it is.
 
 ## [0.6.5] - 2026-11-27

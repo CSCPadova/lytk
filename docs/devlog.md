@@ -3,6 +3,28 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-02 — The LilyPond writer keeps a cross-staff voice home
+
+With `\change Staff` read, `Voice::staff` (the staff most of a voice's bar
+is on) also chose where the LilyPond writer wrote a voice's bar
+(`voice_matches_staff`). That writer writes no `\change Staff`, so a bar
+spent mostly on the other staff was written there, in another Voice, and
+LilyPond played that staff's dynamics on it: the LilyPond oracle lost two
+velocities in `repeats.ly` (bar 97). The old rule, the first element's
+staff, loses eight in `pedal.ly` instead, whose first bar starts on the
+lower staff.
+
+- **The change.** `voice_homes` finds, once per part, the staff each voice
+  number is on most of the piece. A voice is written on the staff all its
+  elements are on, as before, and only when they cross staves in a bar on
+  its home, so a file that numbers its voices per staff (voice 1 on each)
+  is read as it was.
+- **Test:** `a_voice_crossing_staves_stays_on_its_own` in
+  `ir_to_ly/tests.rs`. The oracle's velocity baseline rises from 9,935 to
+  9,937 (`repeats-0` 1,666 → 1,668, `pedal-0` unchanged at 716).
+- **Next:** writing `\change Staff` for the notes that cross, so each
+  note is on its own staff in the LilyPond output too.
+
 ## 2026-12-02 — `\change Staff`
 
 Nothing in the reader handled `\change Staff = "name"` (only `builtins.rs`
