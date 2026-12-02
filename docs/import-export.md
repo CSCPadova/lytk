@@ -197,6 +197,7 @@ Numbers as of 0.5.0.
 | Multi-voice | ✅ | `<< \\\\ >>` syntax |
 | Multi-staff | ✅ | `\new Staff`, `\new PianoStaff` |
 | Variables | ✅ | Definition + resolution |
+| `\parallelMusic` | ✅ | Bars dealt to the named voices in turn, as LilyPond does; a bar check inside a `<< >>` in the block, or in a variable it uses, doesn't split it |
 | Movements | ✅ | Each `\score` block and each top-level music expression (`{ }`, `<< >>`, `\new Staff`, `\relative`, a music variable), in order, as LilyPond makes a score of each; `\book`/`\bookpart` scores and music too, their `\header` the book's |
 | `\include` | ✅ | LilyPond's language files (`english.ly`, …) set the pitch language. Other files are followed with `include_paths=` (the file's directory, then the paths; a diagnostic in an included file is reported at its `\include`); without it they are not (`ignored-include`) |
 | `\transpose` | ✅ | Transposing instrument context |
@@ -247,6 +248,7 @@ A warning is input lytk reads around.
 | `unknown-language` | warning | `\language` with a name lytk does not know |
 | `dropped-music` | warning | The movements after the first, from a reader that takes one (`from_lilypond`, `convert_str`) |
 | `skipped-score` | warning | A `\score` with `\midi` and no `\layout` |
+| `parallel-music` | warning | A `\parallelMusic` block without bar checks (its voices are not defined), or a bar whose voices differ in length |
 | `unsupported-value` | warning | A value LilyPond accepts but lytk cannot represent (durations past 1024, time-signature denominators or tuplet terms past 255), or ignores as LilyPond does (`\time 1/0`) |
 
 `check_lilypond(text)` checks the syntax only, from the parse tree (about

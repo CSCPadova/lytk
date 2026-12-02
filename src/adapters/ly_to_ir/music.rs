@@ -876,6 +876,11 @@ pub(super) fn handle_escaped_word(
         "\\relative" => {
             i = consume_relative(state, children, i);
         }
+        // Defines its voices where it stands (Alkan's op. 31 does so inside
+        // a music variable), and is no music itself.
+        "\\parallelMusic" => {
+            i = super::parallel::consume_parallel_music(state, children, i);
+        }
         "\\octaveCheck" => {
             // `\octaveCheck c''` is no note: in relative mode the music goes
             // on from its pitch (LilyPond warns when the note before differs),
@@ -1382,8 +1387,12 @@ pub(super) fn handle_punctuation(state: &mut WalkState, punc: &str) {
     match punc {
         // A bar check only checks; bars come from the meter. It does end the
         // run, so a following post-event (`| \p`) lands here rather than on
-        // the note before the bar line.
-        "|" => state.flush_voice(),
+        // the note before the bar line. In a `\parallelMusic` block it ends
+        // a voice's segment too.
+        "|" => {
+            state.flush_voice();
+            super::parallel::bar_check(state);
+        }
         "(" => {
             // Slur start: attach to most recent note or chord
             let target = match state.current_voice.last_mut() {

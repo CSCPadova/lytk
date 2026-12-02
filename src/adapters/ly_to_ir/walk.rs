@@ -16,6 +16,8 @@ use super::lyrics::{
 use super::merge::{assign_piano_direction_staff, part_is_dynamics_only};
 use super::modifiers::{consume_relative, consume_transpose, relative_start};
 use super::music::walk_music_block;
+use super::parallel::consume_parallel_music;
+use super::parallel::undealt;
 use super::state::{PartBuild, VarDef, WalkState};
 use super::text::header_block_fields;
 use crate::diagnostics::{Diagnostic, Severity};
@@ -96,6 +98,10 @@ fn walk_top<'a>(state: &mut WalkState<'a>, parent: Node<'a>) {
                                 i += 1;
                             }
                         }
+                    }
+                    "\\parallelMusic" => {
+                        i = consume_parallel_music(state, &children, i + 1);
+                        continue;
                     }
                     "\\relative" => {
                         // Top-level \relative c' { ... }
@@ -338,6 +344,33 @@ fn walk_top<'a>(state: &mut WalkState<'a>, parent: Node<'a>) {
                                         state.definitions.insert(var_name, def);
                                     }
                                     i = j + 1; // skip to after block
+                                    continue;
+                                } else if next.kind() == "escaped_word"
+                                    && !(is_lyricmode || is_figuremode || is_chordmode)
+                                    && matches!(
+                                        state
+                                            .definitions
+                                            .get(state.text(*next).trim_start_matches('\\')),
+                                        Some(VarDef::Music { .. })
+                                    )
+                                {
+                                    // `name = \other`: the other variable's
+                                    // music; `name = \relative c' \other`
+                                    // makes it relative.
+                                    let other = state.text(*next).trim_start_matches('\\');
+                                    let def = if is_relative {
+                                        capture_variable(state, false, None, |state| {
+                                            enter_assignment(state, relative);
+                                            state.relative_depth += 1;
+                                            walk_body(state, &children, j);
+                                            state.relative_depth -= 1;
+                                        })
+                                        .0
+                                    } else {
+                                        state.definitions[other].clone()
+                                    };
+                                    state.definitions.insert(var_name, def);
+                                    i = j + 1;
                                     continue;
                                 } else if next.kind() == "named_context" {
                                     // Variable is `name = \new Staff { ... }`
@@ -685,11 +718,15 @@ pub(super) fn walk_parallel_music(state: &mut WalkState, node: Node) {
         .iter()
         .any(|c| c.kind() == "parallel_music_separator");
 
-    if has_voice_separator {
-        walk_parallel_music_voices(state, &children);
-    } else {
-        walk_parallel_music_staves(state, &children);
-    }
+    // Inside a `\parallelMusic` block, LilyPond splits each branch at its own
+    // bar checks; here they split nothing.
+    undealt(state, |state| {
+        if has_voice_separator {
+            walk_parallel_music_voices(state, &children);
+        } else {
+            walk_parallel_music_staves(state, &children);
+        }
+    });
 }
 
 /// Walk a `<< ... >>` block that contains `\\` voice separators.
@@ -1507,7 +1544,7 @@ pub(super) fn walk_body(state: &mut WalkState, children: &[Node], i: usize) -> u
 /// Read an assignment's value on its own: from its `\relative` start pitch
 /// when it has one, else absolute, whatever the definitions and movements
 /// before it left behind (`capture_variable` puts the state back after it).
-fn enter_assignment(state: &mut WalkState, relative: Option<Pitch>) {
+pub(super) fn enter_assignment(state: &mut WalkState, relative: Option<Pitch>) {
     state.in_relative = relative.is_some();
     state.relative_ref = relative;
     state.prev_pitch = relative;
@@ -1515,7 +1552,7 @@ fn enter_assignment(state: &mut WalkState, relative: Option<Pitch>) {
 
 /// Walk a variable's body in isolation, from position 0, and capture what it
 /// defines: the parts it built (`as_parts`), or its music as a timeline.
-fn capture_variable<R>(
+pub(super) fn capture_variable<R>(
     state: &mut WalkState,
     as_parts: bool,
     block: Option<(usize, usize, crate::ir::language::PitchLanguage)>,
@@ -1567,6 +1604,7 @@ fn capture_variable<R>(
             len,
             main_lane,
             block,
+            dealt: None,
         }
     };
     (def, result)
