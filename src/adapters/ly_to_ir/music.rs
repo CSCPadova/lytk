@@ -340,8 +340,12 @@ fn handle_symbol(state: &mut WalkState, children: &[Node], i: usize, sym: &str) 
 
     match sym {
         "r" => {
-            // Regular rest
-            let dur = consume_duration(state, children, &mut i);
+            // Regular rest; its *N/M factor carries forward, as a note's does
+            let mut dur = consume_duration(state, children, &mut i);
+            if let Some(scale) = consume_duration_scale(state, children, &mut i) {
+                dur.base *= scale;
+                state.last_duration = dur.clone();
+            }
             let attachments = consume_attachments(state, children, &mut i);
             let mut rest = Rest::new(dur);
             apply_rest_attachments(&mut rest, &attachments);
