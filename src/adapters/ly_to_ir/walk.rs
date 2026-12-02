@@ -776,7 +776,8 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
         state.tuplet_stack = saved_tuplet_stack.clone();
         state.auto_beam_off = saved_auto_beam_off;
         // Each branch is a new Voice (LilyPond's "1", "2", …).
-        state.voice_tag = state.fresh_tag();
+        state.voice_tag = saved_voice_tag;
+        state.open_voice();
 
         walk_voice_branch(state, children, branch_indices);
         state.flush_voice();
@@ -1148,7 +1149,8 @@ pub(super) fn walk_context_body(
         state.voice_tag = match state.voice_tags.get(name) {
             Some(&tag) => tag,
             None => {
-                let tag = state.fresh_tag();
+                state.open_voice();
+                let tag = state.voice_tag;
                 if !name.is_empty() {
                     state.voice_tags.insert(name.to_string(), tag);
                 }
@@ -1324,6 +1326,11 @@ pub(super) fn walk_context_body(
             super::music::add_percussion_clef(state);
         }
     }
+    let inside = state
+        .parts
+        .last()
+        .map(|pb| (pb.context.clone(), pb.id.clone()));
+    let outside = std::mem::replace(&mut state.enclosing, inside);
 
     while i < children.len() {
         let node = children[i];
@@ -1376,6 +1383,7 @@ pub(super) fn walk_context_body(
         i += 1;
     }
 
+    state.enclosing = outside;
     // Restore relative state for other parts
     state.in_relative = was_relative;
     state.relative_ref = old_ref;
@@ -1452,8 +1460,17 @@ fn merge_piano_staff_parts(
     with_props: &std::collections::HashMap<String, String>,
 ) {
     let window: Vec<PartBuild> = state.parts.drain(parts_before..).collect();
+    // A staff of spacers is a staff still when `\change Staff` moves music
+    // onto it, and no staff with music has its name (as the variable's
+    // staff does in `\context Staff = "upper" << \global \upper >>`).
+    let mut targets = state.staff_change_targets(&window);
+    for pb in window.iter().filter(|pb| !part_is_dynamics_only(pb)) {
+        targets.remove(&pb.id);
+    }
     let (mut dynamics, staves): (Vec<PartBuild>, Vec<PartBuild>) =
-        window.into_iter().partition(part_is_dynamics_only);
+        window.into_iter().partition(|pb| {
+            part_is_dynamics_only(pb) && !(pb.context != "Dynamics" && targets.contains(&pb.id))
+        });
 
     if staves.is_empty() {
         // Degenerate PianoStaff with no real staves — restore the parts.
@@ -1475,11 +1492,21 @@ fn merge_piano_staff_parts(
         tl: Timeline::default(),
         ..first.clone()
     };
+    let staves: Vec<PartBuild> = std::iter::once(first).chain(staves).collect();
+    // `\change Staff` names a staff of the group; k < num_staves ≤ 255.
+    let names: std::collections::HashMap<String, u8> = staves
+        .iter()
+        .enumerate()
+        .filter(|(_, pb)| !pb.id.is_empty())
+        .map(|(k, pb)| (pb.id.clone(), k as u8 + 1))
+        .collect();
     let mut lane_offset = 0u8;
-    for (k, mut pb) in std::iter::once(first).chain(staves).enumerate() {
+    for (k, mut pb) in staves.into_iter().enumerate() {
         pb.tl.fold_spacer_lanes();
         let top_lane = pb.tl.lanes.keys().copied().max().unwrap_or(0);
-        base.tl.absorb(pb.tl.into_staff(k as u8 + 1, lane_offset)); // k < num_staves ≤ 255
+        let mut tl = pb.tl.into_staff(k as u8 + 1, lane_offset);
+        state.place_staff_changes(&mut tl, &names);
+        base.tl.absorb(tl);
         lane_offset = lane_offset.saturating_add(top_lane);
     }
     for d in &mut dynamics {
@@ -1602,6 +1629,7 @@ pub(super) fn capture_variable<R>(
     // The variable's own music: the voice using it takes it over.
     let saved_tags = (state.voice_tag, state.last_tag);
     state.voice_tag = super::state::CAPTURE_VOICE;
+    let saved_staff = state.voice_staff.remove(&super::state::CAPTURE_VOICE);
     let saved_pos = (state.pos, state.voice_start, state.origin);
     // Parts a variable defines are numbered where it is used.
     let saved_counter = state.part_counter;
@@ -1622,6 +1650,12 @@ pub(super) fn capture_variable<R>(
 
     let parts = std::mem::replace(&mut state.parts, saved_parts);
     (state.voice_tag, state.last_tag) = saved_tags;
+    let staff_after = state.voice_staff.remove(&super::state::CAPTURE_VOICE);
+    if let Some(change) = saved_staff {
+        state
+            .voice_staff
+            .insert(super::state::CAPTURE_VOICE, change);
+    }
     (state.pos, state.voice_start, state.origin) = saved_pos;
     state.part_counter = saved_counter;
     // Restore state so variable definitions don't leak context
@@ -1644,6 +1678,7 @@ pub(super) fn capture_variable<R>(
             main_lane,
             block,
             dealt: None,
+            staff_after,
         }
     };
     (def, result)

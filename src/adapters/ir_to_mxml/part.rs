@@ -211,20 +211,7 @@ impl IrToMxmlAdapter {
 
         // The first voice of each staff is where that staff's directions are
         // interleaved.
-        let voice_staff = |voice: &Voice| -> u8 {
-            voice
-                .elements
-                .iter()
-                .find_map(|e| {
-                    let s = match e {
-                        VoiceElement::Note(n) => n.staff,
-                        VoiceElement::Rest(r) => r.staff,
-                        VoiceElement::Chord(c) => c.staff,
-                    };
-                    (s != 0).then_some(s)
-                })
-                .unwrap_or(1)
-        };
+        let voice_staff = |voice: &Voice| -> u8 { voice.staff().unwrap_or(1) };
         let mut first_voice_for_staff: std::collections::BTreeMap<u8, usize> =
             std::collections::BTreeMap::new();
         for (vi, voice) in voices.iter().enumerate() {

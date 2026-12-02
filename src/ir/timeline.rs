@@ -380,7 +380,7 @@ fn set_voice_number(e: &mut VoiceElement, n: u8) {
     }
 }
 
-fn set_staff(e: &mut VoiceElement, staff: u8) {
+pub(crate) fn set_staff(e: &mut VoiceElement, staff: u8) {
     match e {
         VoiceElement::Note(n) => n.staff = staff,
         VoiceElement::Rest(r) => r.staff = staff,

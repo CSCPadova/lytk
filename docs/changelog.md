@@ -75,6 +75,15 @@ engineering notes are in the [development log](devlog.md).
   >>`). They followed one another, so the rest of the side, and every bar
   after the block, came late (Gervasio's mandolin sonatas, Dvořák's 9th
   and Mozart's K. 488 on Mutopia).
+- `\change Staff = "name"` moves the voice to the named staff of its
+  PianoStaff or GrandStaff until the next `\change`, as in LilyPond: its
+  notes and rests are written on that staff (`<staff>` in MusicXML), in
+  the same voice. It was ignored, so every cross-staff note stayed on its
+  voice's own staff (Debussy's *Clair de lune* on Mutopia defines `\cu`
+  and `\cl` for it). A staff of spacers that a `\change` names is a
+  staff, not folded away, and a voice is written with the staff most of
+  its bar is on. A name no staff of the group has is reported
+  (`change-staff`), and the music stays where it is.
 
 ## [0.6.5] - 2026-11-27
 

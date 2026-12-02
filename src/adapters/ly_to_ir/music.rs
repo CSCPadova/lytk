@@ -1192,6 +1192,33 @@ pub(super) fn handle_escaped_word(
                 }
             }
         }
+        "\\change" => {
+            // `\change Staff = "name"`: the voice goes on the named staff of
+            // its group, until the next `\change`.
+            if let Some(&lhs) = children.get(i).filter(|n| n.kind() == "assignment_lhs") {
+                let context = state.text(lhs).trim().to_string();
+                i += 1;
+                if children
+                    .get(i)
+                    .is_some_and(|n| n.kind() == "punctuation" && state.text(*n) == "=")
+                {
+                    i += 1;
+                    if let Some(&val) = children
+                        .get(i)
+                        .filter(|n| matches!(n.kind(), "string" | "symbol"))
+                    {
+                        i += 1;
+                        if context == "Staff" {
+                            let name = match val.kind() {
+                                "string" => extract_string_value(state, val),
+                                _ => state.text(val).to_string(),
+                            };
+                            state.change_staff(name, val);
+                        }
+                    }
+                }
+            }
+        }
         "\\set" => {
             // \set Staff.instrumentName = "value"
             // Tree-sitter: assignment_lhs(property_expression(symbol, ".", symbol)) "=" string

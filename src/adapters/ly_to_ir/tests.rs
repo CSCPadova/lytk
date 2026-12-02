@@ -4986,3 +4986,246 @@ mod simultaneous_voice_sides {
         );
     }
 }
+
+/// `\change Staff = "name"` moves the voice to the named staff of its
+/// PianoStaff until the next `\change`, as LilyPond does: its notes and rests
+/// are written on that staff, in the same voice.
+mod change_staff {
+    use crate::adapters::ir_to_mxml::IrToMxmlAdapter;
+    use crate::adapters::ly_to_ir::LyToIrAdapter;
+    use crate::adapters::{FromIrAdapter, ToIrAdapter};
+    use crate::diagnostics::Diagnostic;
+    use crate::ir::note::VoiceElement;
+    use crate::ir::Score;
+
+    const CU_CL: &str =
+        "cu = { \\change Staff = \"upper\" }\ncl = { \\change Staff = \"lower\" }\n";
+
+    /// A piano score of `upper` and a lower staff holding a low G.
+    fn piano(upper: &str) -> String {
+        format!(
+            "{CU_CL}\\score {{ \\new PianoStaff << \\new Staff = \"upper\" {upper}\n\
+             \\new Staff = \"lower\" {{ \\clef bass g,1 }} >> }}"
+        )
+    }
+
+    fn score(src: &str) -> Score {
+        LyToIrAdapter::new().convert_str(src).expect("reads")
+    }
+
+    /// Every note as (MIDI number, staff), sorted.
+    fn staves(src: &str) -> Vec<(i32, u8)> {
+        let score = score(src);
+        let mut notes: Vec<(i32, u8)> = score
+            .parts()
+            .iter()
+            .flat_map(|p| &p.measures)
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.elements)
+            .flat_map(VoiceElement::notes)
+            .map(|n| (n.pitch.midi_number(), n.staff))
+            .collect();
+        notes.sort_unstable();
+        notes
+    }
+
+    /// The staff of every written rest, in reading order.
+    fn rest_staves(src: &str) -> Vec<u8> {
+        score(src)
+            .parts()
+            .iter()
+            .flat_map(|p| &p.measures)
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.elements)
+            .filter_map(|e| match e {
+                VoiceElement::Rest(r) if !r.is_spacer => Some(r.staff),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn warnings(src: &str) -> Vec<Diagnostic> {
+        LyToIrAdapter::new()
+            .read_str(src)
+            .expect("reads")
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "change-staff")
+            .collect()
+    }
+
+    #[test]
+    fn a_voice_moves_to_the_named_staff() {
+        let src = piano(r#"{ c''4 \change Staff = "lower" c4 \change Staff = "upper" d''4 r4 }"#);
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+    }
+
+    #[test]
+    fn through_variables() {
+        // Debussy's Clair de lune on Mutopia defines `\cu` and `\cl` so.
+        assert_eq!(
+            staves(&piano(r"{ c''4 \cl c4 \cu d''4 r4 }")),
+            [(43, 2), (48, 2), (72, 1), (74, 1)]
+        );
+    }
+
+    #[test]
+    fn inside_relative() {
+        assert_eq!(
+            staves(&piano(r"\relative c'' { c4 \cl c,, \cu d'' r }")),
+            [(43, 2), (48, 2), (72, 1), (74, 1)]
+        );
+    }
+
+    #[test]
+    fn it_stays_there_until_the_next_change() {
+        assert_eq!(
+            staves(&piano(r"{ c''4 \cl c4 d4 \cu e''4 }")),
+            [(43, 2), (48, 2), (50, 2), (72, 1), (76, 1)]
+        );
+    }
+
+    #[test]
+    fn rests_move_too() {
+        assert_eq!(rest_staves(&piano(r"{ c''4 \cl r4 \cu r4 d''4 }")), [2, 1]);
+    }
+
+    #[test]
+    fn a_variable_used_after_a_change_is_on_that_staff() {
+        let src = format!("m = {{ c4 d4 }}\n{}", piano(r"{ c''4 \cl \m \cu e''4 }"));
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (50, 2), (72, 1), (76, 1)]);
+    }
+
+    #[test]
+    fn a_change_inside_a_variable_lasts_after_it() {
+        let src = format!(
+            "down = {{ \\change Staff = \"lower\" c4 d4 }}\n{}",
+            piano(r"{ \down e4 \cu f''4 }")
+        );
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (50, 2), (52, 2), (77, 1)]);
+    }
+
+    #[test]
+    fn a_branch_of_a_simultaneous_block_moves_alone() {
+        // Each side of `\\` is a Voice of its own: the voice after the block
+        // is where it was.
+        assert_eq!(
+            staves(&piano(r"{ << { c''4 \cl c4 } \\ { e'2 } >> d''2 }")),
+            [(43, 2), (48, 2), (64, 1), (72, 1), (74, 1)]
+        );
+    }
+
+    #[test]
+    fn voices_opened_after_a_change_start_on_that_staff() {
+        // LilyPond makes them in the staff the voice is on.
+        assert_eq!(
+            staves(&piano(r"{ c''4 \cl << { c4 } \\ { e,4 } >> d4 \cu e''4 }")),
+            [(40, 2), (43, 2), (48, 2), (50, 2), (72, 1), (76, 1)]
+        );
+    }
+
+    #[test]
+    fn music_before_a_change_inside_a_variable_stays_on_the_voices_staff() {
+        let src = format!(
+            "{CU_CL}m = {{ c''4 \\cl c4 \\cu d''2 }}\n{}",
+            piano(r"{ \m }")
+        );
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+    }
+
+    #[test]
+    fn a_change_in_parallel_music_is_its_voices_alone() {
+        // Debussy's Clair de lune on Mutopia: the upper voice's `\cl … \cu`
+        // left the lower voice's bars on the upper staff.
+        let src = format!(
+            "{CU_CL}\\parallelMusic #'(up down) {{ c''4 \\cl c4 \\cu d''2 | g,1 | }}\n\
+             \\score {{ \\new PianoStaff << \\new Staff = \"upper\" \\up\n\
+             \\new Staff = \"lower\" {{ \\clef bass \\down }} >> }}"
+        );
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+    }
+
+    #[test]
+    fn a_staff_named_with_an_instrument_name_is_found() {
+        let src = format!(
+            "{CU_CL}\\score {{ \\new PianoStaff << \\new Staff = \"upper\" {{ c''4 \\cl c4 \\cu d''2 }}\n\
+             \\new Staff = \"lower\" \\with {{ instrumentName = \"Left\" }} {{ \\clef bass g,1 }} >> }}"
+        );
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+    }
+
+    #[test]
+    fn an_unnamed_staff_used_in_a_named_one_is_that_staff() {
+        // Beethoven's Appassionata on Mutopia (LVB_Sonate_57_2)
+        let src = format!(
+            "{CU_CL}upper = \\context Staff {{ c''4 \\cl c4 \\cu d''2 }}\n\
+             lower = \\context Staff {{ \\clef bass g,1 }}\n\
+             \\score {{ \\context PianoStaff <<\n\
+             \\context Staff = \"upper\" << \\upper >>\n\
+             \\context Staff = \"lower\" << \\lower >> >> }}"
+        );
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+        assert!(warnings(&src).is_empty());
+    }
+
+    #[test]
+    fn a_staff_of_spacers_takes_the_music_moved_to_it() {
+        // LilyPond's regression test beam-cross-staff-auto-knee.ly
+        let src = r#"\context PianoStaff <<
+            \new Staff = "up" { b'8[ \change Staff = "down" d8] c'8[ \change Staff = "up" c''8] r2 }
+            \new Staff = "down" { \clef bass s1 } >>"#;
+        assert_eq!(staves(src), [(50, 2), (60, 2), (71, 1), (72, 1)]);
+        assert!(warnings(src).is_empty());
+        assert_eq!(score(src).parts()[0].staves, 2);
+    }
+
+    #[test]
+    fn a_change_to_a_staff_the_group_lacks_is_reported() {
+        let src = piano(r#"{ c''4 \change Staff = "nowhere" c'4 d''2 }"#);
+        assert_eq!(staves(&src), [(43, 2), (60, 1), (72, 1), (74, 1)]);
+        assert_eq!(warnings(&src).len(), 1);
+    }
+
+    #[test]
+    fn a_change_outside_a_staff_group_is_reported() {
+        let src = r#"\score { << \new Staff = "a" { c'4 \change Staff = "b" d'4 e'2 }
+                      \new Staff = "b" { c1 } >> }"#;
+        assert_eq!(staves(src), [(48, 1), (60, 1), (62, 1), (64, 1)]);
+        assert_eq!(warnings(src).len(), 1);
+    }
+
+    #[test]
+    fn music_xml_writes_the_staff_on_each_note() {
+        let score = score(&piano(r"{ c''4 \cl c4 \cu d''4 r4 }"));
+        let xml = IrToMxmlAdapter::new().convert(&score).expect("writes");
+        // (step, octave, staff) of each pitched note, in the order written.
+        let notes: Vec<(String, String, String)> = xml
+            .split("<note")
+            .skip(1)
+            .filter(|n| n.contains("<pitch>"))
+            .map(|n| {
+                let get = |tag: &str| {
+                    let open = format!("<{tag}>");
+                    let start = n.find(&open).expect(tag) + open.len();
+                    let end = start + n[start..].find('<').unwrap();
+                    n[start..end].to_string()
+                };
+                (get("step"), get("octave"), get("staff"))
+            })
+            .collect();
+        let want = [
+            ("C", "5", "1"),
+            ("C", "3", "2"),
+            ("D", "5", "1"),
+            ("G", "2", "2"),
+        ];
+        let want: Vec<(String, String, String)> = want
+            .iter()
+            .map(|(s, o, st)| (s.to_string(), o.to_string(), st.to_string()))
+            .collect();
+        assert_eq!(notes, want);
+        // The moved note stays in its voice.
+        let moved = xml.split("<note").nth(2).unwrap();
+        assert!(moved.contains("<voice>1</voice>"), "{moved}");
+    }
+}

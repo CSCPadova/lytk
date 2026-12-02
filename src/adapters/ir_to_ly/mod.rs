@@ -416,21 +416,13 @@ fn voice_has_content(voice: &Voice) -> bool {
     })
 }
 
-fn element_staff(elem: &VoiceElement) -> u8 {
-    match elem {
-        VoiceElement::Note(n) => n.staff,
-        VoiceElement::Rest(r) => r.staff,
-        VoiceElement::Chord(c) => c.staff,
-    }
-}
-
-/// A voice is assigned to exactly one staff — its *primary* staff, the staff
-/// of its first element carrying staff info. A voice whose notes span multiple
-/// staves (cross-staff) thus belongs to one staff only, instead of being
-/// duplicated into every staff it touches. A voice with no staff info (e.g. a
-/// single-staff part) matches every staff.
+/// A voice is assigned to exactly one staff — its *primary* staff
+/// ([`Voice::staff`]). A voice whose notes span multiple staves (cross-staff)
+/// thus belongs to one staff only, instead of being duplicated into every
+/// staff it touches. A voice with no staff info (e.g. a single-staff part)
+/// matches every staff.
 fn voice_matches_staff(voice: &Voice, staff_num: u8) -> bool {
-    match voice.elements.iter().map(element_staff).find(|&s| s != 0) {
+    match voice.staff() {
         Some(primary) => primary == staff_num,
         None => true,
     }

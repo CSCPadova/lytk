@@ -3,6 +3,75 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-02 — `\change Staff`
+
+Nothing in the reader handled `\change Staff = "name"` (only `builtins.rs`
+listed it), so a cross-staff note stayed on its voice's own staff. In
+LilyPond the Voice context moves to the named Staff and stays until the next
+`\change`.
+
+- **Reading it.** `\change` is an `escaped_word`, an `assignment_lhs`
+  (`Staff`), `=` and a `string` or `symbol`. `WalkState::change_staff`
+  numbers the name and records, per voice tag (`voice_staff`), the staff the
+  voice is on. `push_voice_element` stamps it on each note and rest, in a
+  reader-only field (`staff_change`, `#[serde(skip)]`, 0 in every score
+  returned), as `lyric_voice` is.
+- **Voices.** A `\\` branch or a `\new Voice` starts on the staff of the
+  voice that opens it (LilyPond creates it there, `open_voice`); a change
+  inside a branch ends with it. In `\parallelMusic` the staff is one of a
+  voice's own settings (`parallel::Settings`), so another voice's segments
+  don't move it.
+- **Variables.** A variable's music before any `\change` in it is marked
+  `CAPTURE_STAFF`, as its voice is `CAPTURE_VOICE`, and takes the staff of
+  the voice using it; only the spliced copy is rewritten. A `\change` left
+  in force at its end (`cu = { \change Staff = "upper" }`) carries on in
+  that voice (`VarDef::Music::staff_after`).
+- **Staff numbers.** A part keeps its context's name (`PartBuild::id`).
+  `merge_piano_staff_parts` maps each name to its staff's number
+  (`place_staff_changes`); a name the group lacks is reported once
+  (`change-staff`) and its music stays home, and so is a `\change` in a
+  staff outside a PianoStaff or GrandStaff. Two cases needed the name kept:
+  a staff of spacers that a `\change` names is a staff, no longer folded as
+  a Dynamics lane (LilyPond's `beam-cross-staff*.ly`), unless a staff with
+  music has its name; and an unnamed `\context Staff` variable used inside
+  a named staff is that staff (`upper = \context Staff { … }` in
+  `\context Staff = "upper" << \global \upper >>`, Beethoven's op. 57).
+- **A voice's staff.** Four places took a voice's staff from its first
+  element: the MusicXML writer (where a staff's directions go), the
+  LilyPond writer (`voice_matches_staff`), the MIDI writer and the stem
+  pass. A voice that began a bar cross-staff was filed under the other
+  staff for the whole bar (`pedal.ly`). `Voice::staff` is now the one rule:
+  the staff most of its sounding time is on. The stem pass reads each
+  note's clef from its own staff.
+- **Tests:** `change_staff` in `ly_to_ir/tests.rs` (17, including the
+  MusicXML `<staff>` and `<voice>` of a moved note), and `Voice::staff`'s
+  in `ir/voice.rs`.
+- **Corpus** (Mutopia and LilyPond's regression tests, 7,866 sources, `dev`
+  against this change): every exit status and output file is the same, and
+  no note's bar or pitch changes in any output. 223 sources change: 257
+  outputs move notes between staves, and 27 gain staves, each a staff of
+  spacers a `\change` names. In the regression tests that is the second
+  staff, and 9 parts take the upper staff's name with it; Rachmaninoff's
+  op. 3 no. 2 now has the four staves it declares. BWV 857's first score
+  (MIDI only, `\articulate`, all four voices over a staff of spacers)
+  already came out with odd extra staves, and now has the spacer staff too.
+- **Still reported** (289 `change-staff` warnings in 159 sources):
+  - About 210 name a staff declared without quotes (`\context Staff=upper`).
+    `extract_named_context` reads only a string after `=`; unquoted names
+    are common (Voice names that `\lyricsto` follows among them), so
+    reading them is a change of its own.
+  - After an `\override` or `\set` with a Scheme value and then a comment
+    line, the syntax tree ends the next context before its name (`\new
+    Staff`, then `=` and `"upper"` beside it), so the name is lost;
+    *Clair de lune* hits this, and its cross-staff notes stay home until it
+    is fixed. Reading the name there (in `walk_context_body`) moves its
+    notes in exactly its cross-staff bars, and joins pieces that were split
+    into false movements (`WinchesterNew`), but empties others (`Uxbridge`,
+    `ToGodBeTheGlory`), so it is left for its own change.
+- **Not changed:** `\autoChange`; a `\change` to a staff of another group.
+  The LilyPond writer still writes a cross-staff voice on its own staff,
+  without `\change`.
+
 ## 2026-12-01 — Every element on a side of `\\` starts with the side
 
 The previous entry left one case: braced blocks, contexts and variables on

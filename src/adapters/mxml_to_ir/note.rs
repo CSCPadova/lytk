@@ -97,6 +97,7 @@ pub(super) fn convert_note(mxml_note: &mxml::Note, divisions: i64) -> Option<Not
             dynamics: Vec::new(),
             wedges: Vec::new(),
             text_directions: Vec::new(),
+            staff_change: 0,
         };
 
         // Check notations for fermata and tuplet display

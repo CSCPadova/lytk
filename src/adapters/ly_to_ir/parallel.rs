@@ -64,6 +64,8 @@ struct Settings {
     slur_placement: Placement,
     auto_beam_off: bool,
     current_voice_number: u8,
+    /// The staff a `\change Staff` moved the voice to.
+    staff: Option<u32>,
 }
 
 impl Settings {
@@ -74,6 +76,7 @@ impl Settings {
             slur_placement: state.slur_placement,
             auto_beam_off: state.auto_beam_off,
             current_voice_number: state.current_voice_number,
+            staff: state.voice_staff.get(&state.voice_tag).copied(),
         }
     }
 
@@ -83,6 +86,10 @@ impl Settings {
         state.slur_placement = self.slur_placement;
         state.auto_beam_off = self.auto_beam_off;
         state.current_voice_number = self.current_voice_number;
+        match self.staff {
+            Some(change) => state.voice_staff.insert(state.voice_tag, change),
+            None => state.voice_staff.remove(&state.voice_tag),
+        };
     }
 }
 
