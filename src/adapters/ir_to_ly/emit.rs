@@ -75,6 +75,7 @@ pub(super) fn emit_measures(
     lines: &mut Vec<String>,
 ) {
     let pad = " ".repeat(indent);
+    let homes = super::voice_homes(part);
     let mut emit_state = EmitState::default();
     // The stems LilyPond draws by itself: a stem command only where the
     // source's differ.
@@ -302,10 +303,11 @@ pub(super) fn emit_measures(
         lines.extend(pre);
 
         // Voices
-        let mut voices: Vec<(&Voice, &Voice)> = super::bar_voices(measure, staff_filter, lead)
-            .into_iter()
-            .map(|i| (&measure.voices[i], &defaults.measures[mi].voices[i]))
-            .collect();
+        let mut voices: Vec<(&Voice, &Voice)> =
+            super::bar_voices(measure, staff_filter, lead, &homes)
+                .into_iter()
+                .map(|i| (&measure.voices[i], &defaults.measures[mi].voices[i]))
+                .collect();
         // The staff's bar lasts what the part's does. A staff with no voice
         // in the bar skips it (with the marks that fall there); written as
         // nothing, the staff's later music came a bar early.

@@ -716,16 +716,8 @@ fn staff_measure_fills(
         .map(|m| {
             let mut fills = std::collections::BTreeMap::new();
             for v in &m.voices {
-                let staff = v
-                    .elements
-                    .iter()
-                    .map(|e| match e {
-                        VoiceElement::Note(n) => n.staff,
-                        VoiceElement::Rest(r) => r.staff,
-                        VoiceElement::Chord(c) => c.staff,
-                    })
-                    .next()
-                    .unwrap_or(1);
+                // A cross-staff voice runs its bar on its own staff.
+                let staff = v.staff().unwrap_or(1);
                 let dur = v
                     .elements
                     .iter()

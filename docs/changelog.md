@@ -7,6 +7,87 @@ engineering notes are in the [development log](devlog.md).
 
 ## [Unreleased]
 
+### Added
+
+- `\parallelMusic #'(a b …) { … }` (or `a,b,…`) is read: its bars, split
+  at the bar checks, go to the voices it names in turn, and each name is
+  defined as its voice's bars, as in LilyPond. A later block defines the
+  names again. Durations, and the pitches of a `\relative` inside the
+  block, carry on in the order written; a `\relative` around a voice
+  where it is used goes on from that voice's own bars. It may stand in
+  music too (Alkan's op. 31 defines its voices inside a music variable).
+  The block was read as a movement of its own, its bars one after the
+  other (Debussy's *Clair de lune* on Mutopia). A block without bar
+  checks, or whose voices' bars differ in length, is reported
+  (`parallel-music`), as LilyPond warns. A block names at most 64 voices,
+  and one inside another is not read.
+
+### Fixed
+
+- `name = \other` and `name = \relative c' \other` define `name` as
+  the other variable's music. The value was dropped and read as a
+  movement of its own, so `\name` was unknown where it was used: a part
+  file's `notes = \violinoI` became a movement with no meter and an
+  empty score, and `fagottoII = \fagottoI` left one bassoon out of a
+  `\partcombine` (Mozart's *Magic Flute* on Mutopia).
+- A rest's marks are read: `r8\f`, `r16-\f`, `r4^\p`, a hairpin
+  (`r4\<`, `r4\!`) and `r4_\markup { … }` were dropped, since a rest
+  read only `\fermata`. They are directions at the rest's place now, as
+  a note's are (Joplin's Maple Leaf Rag on Mutopia lost five of its
+  seven dynamics this way). A pitched rest (`c4\rest`) keeps its text
+  too, and a rest's text is written beside it in MusicXML, on its staff.
+- A spacer's dynamics and hairpins are written at its start in MusicXML,
+  not after it: `s2\p` under a voice of quarter notes was a `p` on beat
+  3 (the MusicXML writer emitted a spacer's marks after its `<forward>`
+  or hidden rest).
+- `\set Timing.measurePosition` (or `Score.measurePosition`) is read: the
+  bar lines after it move, as after `\partial`, and a negative position
+  is `\partial`. It was ignored, so a second ending written across a
+  hidden bar line put a piano's hands out of line for the rest of the
+  piece (Beethoven's Für Elise on Mutopia, from bar 12), and a score
+  starting with it began with a full bar.
+- A `\partial` whose bar line falls out of `i64`'s reach (odd
+  denominators near the reader's limits in the meter and the music before
+  it) is dropped; it panicked.
+- A rest takes its duration multiplier: `r8*3/2` lasts a dotted eighth,
+  and a rest with no duration after it lasts as long, as after a note.
+  The multiplier was dropped, so every note after the rest came early
+  (Debussy's *Clair de lune* on Mutopia, bars 19–23).
+- A note or chord standing alone in `<< >>` is read, as a braced one is:
+  `<< bes2. { s8 <f' bes>4 … } >>`, `<< { a2 gis } \\ <d e>1 >>`,
+  `<< c4 e g >>`. It was dropped, and under `\relative` the music after
+  it went on from the wrong pitch, an octave off (Debussy's *Clair de
+  lune* and Grieg's *Hjemkomst* on Mutopia). On a side of `\\` it starts
+  where the side starts, as LilyPond makes each side simultaneous music.
+- A command on a side of `\\` takes its arguments (`\clef bass`, `\repeat
+  unfold 4 { … }`). It was read as a variable, so the clef was lost and
+  the repeat played once. A variable the source names as a command
+  (`\voiceOne`) is still the variable.
+- A side of `\\` that starts without a duration takes the one written
+  before it, in the other side: in `<< { d'16 e' } \\ { g' } >>` the `g'`
+  is a sixteenth, as in LilyPond. It took the duration from before the
+  block (Bach's BWV 928 on Mutopia, bar 6).
+- Every element on a side of `\\` starts where the side starts, as LilyPond
+  makes each side simultaneous music: in `<< { e'4 fis' e' } { cis' d' cis' }
+  \\ { a a a } >>` the two blocks sound together, and so do a block of
+  spacers and the music beside it (`<< { s1 s4\solo } { d'1~ d'4 } \\ … >>`)
+  or a variable of marks and the music before it (`<< \music \marks \\ …
+  >>`). They followed one another, so the rest of the side, and every bar
+  after the block, came late (Gervasio's mandolin sonatas, Dvořák's 9th
+  and Mozart's K. 488 on Mutopia).
+- `\change Staff = "name"` moves the voice to the named staff of its
+  PianoStaff or GrandStaff until the next `\change`, as in LilyPond: its
+  notes and rests are written on that staff (`<staff>` in MusicXML), in
+  the same voice. It was ignored, so every cross-staff note stayed on its
+  voice's own staff (Debussy's *Clair de lune* on Mutopia defines `\cu`
+  and `\cl` for it). A staff of spacers that a `\change` names is a
+  staff, not folded away, and in MusicXML and MIDI a voice is written
+  with the staff most of its bar is on. The LilyPond writer writes no
+  `\change` yet: a voice whose notes cross staves in a bar is written on
+  the staff it is on most of the piece, where LilyPond plays its
+  dynamics. A name no staff of the group has is reported
+  (`change-staff`), and the music stays where it is.
+
 ## [0.6.5] - 2026-11-27
 
 What compiling PDMX's conversion found in the scores LilyPond 2.26 accepts

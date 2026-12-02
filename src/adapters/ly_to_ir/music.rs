@@ -21,7 +21,8 @@ use super::consume::{
     consume_duration_scale, consume_mark, consume_octave_check, consume_octave_marks,
     consume_override, consume_tempo, consume_tremolo, extract_scheme_string, extract_string_value,
     grace_one, is_dynamic_name, mark_text, parse_fraction, parse_grace_block, parse_ly_make_moment,
-    parse_paper_block, previous, punct_text, skip_markup,
+    parse_ly_make_moment_signed, parse_paper_block, previous, punct_text, skip_markup,
+    MAX_MULTIPLIER,
 };
 use super::merge::apply_tuplet_display;
 use super::modifiers::{consume_relative, consume_repeat, consume_transpose};
@@ -39,9 +40,10 @@ fn note_or_pitched_rest(note: Note, attachments: &[String]) -> VoiceElement {
         rest.display_octave = Some(note.pitch.octave);
         rest.voice = note.voice;
         rest.staff = note.staff;
-        // Copy any dynamics/wedges from note
+        // Copy any dynamics/wedges/text from note
         rest.dynamics = note.dynamics.clone();
         rest.wedges = note.wedges.clone();
+        rest.text_directions = note.text_directions.clone();
         VoiceElement::Rest(rest)
     } else {
         VoiceElement::Note(Box::new(note))
@@ -338,8 +340,12 @@ fn handle_symbol(state: &mut WalkState, children: &[Node], i: usize, sym: &str) 
 
     match sym {
         "r" => {
-            // Regular rest
-            let dur = consume_duration(state, children, &mut i);
+            // Regular rest; its *N/M factor carries forward, as a note's does
+            let mut dur = consume_duration(state, children, &mut i);
+            if let Some(scale) = consume_duration_scale(state, children, &mut i) {
+                dur.base *= scale;
+                state.last_duration = dur.clone();
+            }
             let attachments = consume_attachments(state, children, &mut i);
             let mut rest = Rest::new(dur);
             apply_rest_attachments(&mut rest, &attachments);
@@ -419,7 +425,6 @@ fn handle_symbol(state: &mut WalkState, children: &[Node], i: usize, sym: &str) 
                         }
                         let mut rest = Rest::new(dur.clone());
                         rest.is_spacer = true;
-                        apply_rest_attachments(&mut rest, &attachments);
                         state.push_voice_element(VoiceElement::Rest(rest));
                     }
                 }
@@ -875,6 +880,11 @@ pub(super) fn handle_escaped_word(
         "\\relative" => {
             i = consume_relative(state, children, i);
         }
+        // Defines its voices where it stands (Alkan's op. 31 does so inside
+        // a music variable), and is no music itself.
+        "\\parallelMusic" => {
+            i = super::parallel::consume_parallel_music(state, children, i);
+        }
         "\\octaveCheck" => {
             // `\octaveCheck c''` is no note: in relative mode the music goes
             // on from its pitch (LilyPond warns when the note before differs),
@@ -1182,6 +1192,33 @@ pub(super) fn handle_escaped_word(
                 }
             }
         }
+        "\\change" => {
+            // `\change Staff = "name"`: the voice goes on the named staff of
+            // its group, until the next `\change`.
+            if let Some(&lhs) = children.get(i).filter(|n| n.kind() == "assignment_lhs") {
+                let context = state.text(lhs).trim().to_string();
+                i += 1;
+                if children
+                    .get(i)
+                    .is_some_and(|n| n.kind() == "punctuation" && state.text(*n) == "=")
+                {
+                    i += 1;
+                    if let Some(&val) = children
+                        .get(i)
+                        .filter(|n| matches!(n.kind(), "string" | "symbol"))
+                    {
+                        i += 1;
+                        if context == "Staff" {
+                            let name = match val.kind() {
+                                "string" => extract_string_value(state, val),
+                                _ => state.text(val).to_string(),
+                            };
+                            state.change_staff(name, val);
+                        }
+                    }
+                }
+            }
+        }
         "\\set" => {
             // \set Staff.instrumentName = "value"
             // Tree-sitter: assignment_lhs(property_expression(symbol, ".", symbol)) "=" string
@@ -1226,6 +1263,44 @@ pub(super) fn handle_escaped_word(
                                         state.add_event(Event::MeasureLength(len));
                                     }
                                     None => {}
+                                }
+                            } else if prop_text.contains("measurePosition") {
+                                // How far into the bar this is: the bar lines
+                                // after it move, as after `\partial`.
+                                match parse_ly_make_moment_signed(scheme_text) {
+                                    Some((_, 0)) => state.error(
+                                        *val_node,
+                                        "invalid-ratio",
+                                        "a measure position with a zero denominator: dropped"
+                                            .to_string(),
+                                    ),
+                                    // Bounded as a duration multiplier is,
+                                    // which keeps the grid's arithmetic far
+                                    // from `i64` overflow.
+                                    Some((num, den))
+                                        if den > MAX_MULTIPLIER
+                                            || num.unsigned_abs() > u64::from(MAX_MULTIPLIER) =>
+                                    {
+                                        state.warn(
+                                            *val_node,
+                                            "unsupported-value",
+                                            format!(
+                                                "a measure position with a term above \
+                                                 {MAX_MULTIPLIER}: dropped"
+                                            ),
+                                        )
+                                    }
+                                    Some((num, den)) => {
+                                        let at = Frac::new(num, i64::from(den));
+                                        state.add_event(Event::MeasurePosition(at));
+                                    }
+                                    None => state.warn(
+                                        *val_node,
+                                        "unsupported-value",
+                                        "a measure position other than `#(ly:make-moment …)`: \
+                                         dropped, so the bar lines after it may be misplaced"
+                                            .to_string(),
+                                    ),
                                 }
                             } else if let Some(s) = extract_scheme_string(scheme_text) {
                                 apply_set_property(state, &prop_text, &s);
@@ -1343,8 +1418,12 @@ pub(super) fn handle_punctuation(state: &mut WalkState, punc: &str) {
     match punc {
         // A bar check only checks; bars come from the meter. It does end the
         // run, so a following post-event (`| \p`) lands here rather than on
-        // the note before the bar line.
-        "|" => state.flush_voice(),
+        // the note before the bar line. In a `\parallelMusic` block it ends
+        // a voice's segment too.
+        "|" => {
+            state.flush_voice();
+            super::parallel::bar_check(state);
+        }
         "(" => {
             // Slur start: attach to most recent note or chord
             let target = match state.current_voice.last_mut() {
