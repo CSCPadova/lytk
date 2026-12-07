@@ -16,6 +16,8 @@ use super::lyrics::{
 use super::merge::{assign_piano_direction_staff, part_is_dynamics_only};
 use super::modifiers::{consume_relative, consume_transpose, relative_start};
 use super::music::walk_music_block;
+use super::parallel::consume_parallel_music;
+use super::parallel::undealt;
 use super::state::{PartBuild, VarDef, WalkState};
 use super::text::header_block_fields;
 use crate::diagnostics::{Diagnostic, Severity};
@@ -96,6 +98,10 @@ fn walk_top<'a>(state: &mut WalkState<'a>, parent: Node<'a>) {
                                 i += 1;
                             }
                         }
+                    }
+                    "\\parallelMusic" => {
+                        i = consume_parallel_music(state, &children, i + 1);
+                        continue;
                     }
                     "\\relative" => {
                         // Top-level \relative c' { ... }
@@ -338,6 +344,33 @@ fn walk_top<'a>(state: &mut WalkState<'a>, parent: Node<'a>) {
                                         state.definitions.insert(var_name, def);
                                     }
                                     i = j + 1; // skip to after block
+                                    continue;
+                                } else if next.kind() == "escaped_word"
+                                    && !(is_lyricmode || is_figuremode || is_chordmode)
+                                    && matches!(
+                                        state
+                                            .definitions
+                                            .get(state.text(*next).trim_start_matches('\\')),
+                                        Some(VarDef::Music { .. })
+                                    )
+                                {
+                                    // `name = \other`: the other variable's
+                                    // music; `name = \relative c' \other`
+                                    // makes it relative.
+                                    let other = state.text(*next).trim_start_matches('\\');
+                                    let def = if is_relative {
+                                        capture_variable(state, false, None, |state| {
+                                            enter_assignment(state, relative);
+                                            state.relative_depth += 1;
+                                            walk_body(state, &children, j);
+                                            state.relative_depth -= 1;
+                                        })
+                                        .0
+                                    } else {
+                                        state.definitions[other].clone()
+                                    };
+                                    state.definitions.insert(var_name, def);
+                                    i = j + 1;
                                     continue;
                                 } else if next.kind() == "named_context" {
                                     // Variable is `name = \new Staff { ... }`
@@ -685,11 +718,15 @@ pub(super) fn walk_parallel_music(state: &mut WalkState, node: Node) {
         .iter()
         .any(|c| c.kind() == "parallel_music_separator");
 
-    if has_voice_separator {
-        walk_parallel_music_voices(state, &children);
-    } else {
-        walk_parallel_music_staves(state, &children);
-    }
+    // Inside a `\parallelMusic` block, LilyPond splits each branch at its own
+    // bar checks; here they split nothing.
+    undealt(state, |state| {
+        if has_voice_separator {
+            walk_parallel_music_voices(state, &children);
+        } else {
+            walk_parallel_music_staves(state, &children);
+        }
+    });
 }
 
 /// Walk a `<< ... >>` block that contains `\\` voice separators.
@@ -704,7 +741,6 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
     let saved_in_relative = state.in_relative;
     let saved_stem_direction = state.stem_direction;
     let saved_voice_number = state.current_voice_number;
-    let saved_last_duration = state.last_duration.clone();
     let saved_tuplet_stack = state.tuplet_stack.clone();
     let saved_auto_beam_off = state.auto_beam_off;
     let saved_voice_tag = state.voice_tag;
@@ -728,6 +764,8 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
         // Only the first voice resets to saved_prev_pitch; subsequent voices
         // continue from the previous voice's ending pitch. This matches
         // python-ly / quickly's left-to-right sequential processing.
+        // Durations carry on in the order written too: in
+        // `<< { d'16 e' } \\ { g' } >>` the g' is a sixteenth.
         if voice_idx == 0 {
             state.prev_pitch = saved_prev_pitch;
         }
@@ -735,11 +773,11 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
         state.in_relative = saved_in_relative;
         state.stem_direction = saved_stem_direction;
         state.current_voice_number = u8::try_from(voice_idx + 1).unwrap_or(u8::MAX);
-        state.last_duration = saved_last_duration.clone();
         state.tuplet_stack = saved_tuplet_stack.clone();
         state.auto_beam_off = saved_auto_beam_off;
         // Each branch is a new Voice (LilyPond's "1", "2", …).
-        state.voice_tag = state.fresh_tag();
+        state.voice_tag = saved_voice_tag;
+        state.open_voice();
 
         walk_voice_branch(state, children, branch_indices);
         state.flush_voice();
@@ -761,46 +799,66 @@ fn walk_parallel_music_voices(state: &mut WalkState, children: &[Node]) {
 /// Walk the children of a single voice branch within `<< \\ >>`.
 ///
 /// `branch_indices` contains indices into `children` for this voice's nodes.
+/// LilyPond makes each side of `\\` simultaneous music, so every element on
+/// it starts where the side starts, as a branch of `<< >>` does: in
+/// `<< c'4 d' \\ e'2 >>`, `c'` and `d'` sound together, and in
+/// `<< { e'4 f' } { c'4 d' } \\ { a2 } >>` so do the two blocks. The side
+/// ends where its longest element ends. Pitch and duration go on in the order
+/// written.
 fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &[usize]) {
+    let branch: Vec<Node> = branch_indices.iter().map(|&idx| children[idx]).collect();
+    let start = state.pos;
+    let mut end = start;
+    let lane = state.current_voice_number;
+    let tag = state.voice_tag;
+    let begin_element = |state: &mut WalkState| {
+        state.set_pos(start);
+        state.current_voice_number = lane;
+        state.voice_tag = tag;
+    };
+    let end_element = |state: &mut WalkState, end: &mut Frac| {
+        state.flush_voice();
+        *end = (*end).max(state.pos);
+    };
     let mut bi = 0;
     while bi < branch_indices.len() {
         let ci = branch_indices[bi];
         let child = children[ci];
         match child.kind() {
+            "symbol" | "chord" => {
+                begin_element(state);
+                bi = super::music::walk_one(state, &branch, bi).max(bi + 1);
+                end_element(state, &mut end);
+                continue;
+            }
             "named_context" => {
                 let (context, name) = extract_named_context(state, child);
-                // Collect the remaining children indices for context body consumption
-                let remaining: Vec<Node> = branch_indices[bi + 1..]
-                    .iter()
-                    .map(|&idx| children[idx])
-                    .collect();
-                let consumed = walk_context_body(state, &remaining, 0, &context, &name);
+                begin_element(state);
+                let consumed = walk_context_body(state, &branch[bi + 1..], 0, &context, &name);
+                end_element(state, &mut end);
                 bi += 1 + consumed;
                 continue;
             }
             "expression_block" => {
+                begin_element(state);
                 walk_music_block(state, child);
+                end_element(state, &mut end);
             }
             "parallel_music" => {
+                begin_element(state);
                 walk_parallel_music(state, child);
+                end_element(state, &mut end);
             }
             "escaped_word" => {
                 let text = state.text(child).to_string();
-                if text == "\\relative" {
-                    // consume_relative expects a slice; build one from remaining branch nodes
-                    let remaining: Vec<Node> = branch_indices[bi + 1..]
-                        .iter()
-                        .map(|&idx| children[idx])
-                        .collect();
-                    let consumed = consume_relative(state, &remaining, 0);
-                    bi += 1 + consumed;
-                    continue;
-                } else if text == "\\transpose" {
-                    let remaining: Vec<Node> = branch_indices[bi + 1..]
-                        .iter()
-                        .map(|&idx| children[idx])
-                        .collect();
-                    let consumed = consume_transpose(state, &remaining, 0);
+                if text == "\\relative" || text == "\\transpose" {
+                    begin_element(state);
+                    let consumed = if text == "\\relative" {
+                        consume_relative(state, &branch[bi + 1..], 0)
+                    } else {
+                        consume_transpose(state, &branch[bi + 1..], 0)
+                    };
+                    end_element(state, &mut end);
                     bi += 1 + consumed;
                     continue;
                 } else if text == "\\unfoldRepeats" {
@@ -823,16 +881,26 @@ fn walk_voice_branch(state: &mut WalkState, children: &[Node], branch_indices: &
                     }
                     continue;
                 } else {
-                    let var_name = text.trim_start_matches('\\');
-                    if !state.resolve_variable(var_name) {
-                        state.unread_command(child, var_name);
+                    begin_element(state);
+                    if state.resolve_variable(text.trim_start_matches('\\')) {
+                        // A variable, even one named as a command is (`gitarre =
+                        // << \voiceOne \\ \voiceTwo >>`): the source's own wins.
+                        bi += 1;
+                    } else {
+                        // A command with its arguments (`\clef bass`, `\repeat
+                        // unfold 4 { … }`): read as a variable, its words were notes.
+                        bi = super::music::handle_escaped_word(state, &branch, bi, &text)
+                            .max(bi + 1);
                     }
+                    end_element(state, &mut end);
+                    continue;
                 }
             }
             _ => {}
         }
         bi += 1;
     }
+    state.set_pos(end);
 }
 
 /// Walk a `<< ... >>` block that does NOT contain `\\` separators: its children
@@ -866,6 +934,15 @@ fn walk_parallel_music_staves(state: &mut WalkState, children: &[Node]) {
                 let (context, name) = extract_named_context(state, child);
                 begin_branch(state);
                 i = walk_context_body(state, children, i + 1, &context, &name);
+                state.flush_voice();
+                end = end.max(state.pos);
+                continue;
+            }
+            "symbol" | "chord" => {
+                // A note or chord alone is a branch too (`<< bes2. { … } >>`,
+                // `<< c4 e g >>`); pitch and duration go on in the order written.
+                begin_branch(state);
+                i = super::music::walk_one(state, children, i).max(i + 1);
                 state.flush_voice();
                 end = end.max(state.pos);
                 continue;
@@ -1072,7 +1149,8 @@ pub(super) fn walk_context_body(
         state.voice_tag = match state.voice_tags.get(name) {
             Some(&tag) => tag,
             None => {
-                let tag = state.fresh_tag();
+                state.open_voice();
+                let tag = state.voice_tag;
                 if !name.is_empty() {
                     state.voice_tags.insert(name.to_string(), tag);
                 }
@@ -1248,6 +1326,11 @@ pub(super) fn walk_context_body(
             super::music::add_percussion_clef(state);
         }
     }
+    let inside = state
+        .parts
+        .last()
+        .map(|pb| (pb.context.clone(), pb.id.clone()));
+    let outside = std::mem::replace(&mut state.enclosing, inside);
 
     while i < children.len() {
         let node = children[i];
@@ -1300,6 +1383,7 @@ pub(super) fn walk_context_body(
         i += 1;
     }
 
+    state.enclosing = outside;
     // Restore relative state for other parts
     state.in_relative = was_relative;
     state.relative_ref = old_ref;
@@ -1376,8 +1460,17 @@ fn merge_piano_staff_parts(
     with_props: &std::collections::HashMap<String, String>,
 ) {
     let window: Vec<PartBuild> = state.parts.drain(parts_before..).collect();
+    // A staff of spacers is a staff still when `\change Staff` moves music
+    // onto it, and no staff with music has its name (as the variable's
+    // staff does in `\context Staff = "upper" << \global \upper >>`).
+    let mut targets = state.staff_change_targets(&window);
+    for pb in window.iter().filter(|pb| !part_is_dynamics_only(pb)) {
+        targets.remove(&pb.id);
+    }
     let (mut dynamics, staves): (Vec<PartBuild>, Vec<PartBuild>) =
-        window.into_iter().partition(part_is_dynamics_only);
+        window.into_iter().partition(|pb| {
+            part_is_dynamics_only(pb) && !(pb.context != "Dynamics" && targets.contains(&pb.id))
+        });
 
     if staves.is_empty() {
         // Degenerate PianoStaff with no real staves — restore the parts.
@@ -1399,11 +1492,21 @@ fn merge_piano_staff_parts(
         tl: Timeline::default(),
         ..first.clone()
     };
+    let staves: Vec<PartBuild> = std::iter::once(first).chain(staves).collect();
+    // `\change Staff` names a staff of the group; k < num_staves ≤ 255.
+    let names: std::collections::HashMap<String, u8> = staves
+        .iter()
+        .enumerate()
+        .filter(|(_, pb)| !pb.id.is_empty())
+        .map(|(k, pb)| (pb.id.clone(), k as u8 + 1))
+        .collect();
     let mut lane_offset = 0u8;
-    for (k, mut pb) in std::iter::once(first).chain(staves).enumerate() {
+    for (k, mut pb) in staves.into_iter().enumerate() {
         pb.tl.fold_spacer_lanes();
         let top_lane = pb.tl.lanes.keys().copied().max().unwrap_or(0);
-        base.tl.absorb(pb.tl.into_staff(k as u8 + 1, lane_offset)); // k < num_staves ≤ 255
+        let mut tl = pb.tl.into_staff(k as u8 + 1, lane_offset);
+        state.place_staff_changes(&mut tl, &names);
+        base.tl.absorb(tl);
         lane_offset = lane_offset.saturating_add(top_lane);
     }
     for d in &mut dynamics {
@@ -1507,7 +1610,7 @@ pub(super) fn walk_body(state: &mut WalkState, children: &[Node], i: usize) -> u
 /// Read an assignment's value on its own: from its `\relative` start pitch
 /// when it has one, else absolute, whatever the definitions and movements
 /// before it left behind (`capture_variable` puts the state back after it).
-fn enter_assignment(state: &mut WalkState, relative: Option<Pitch>) {
+pub(super) fn enter_assignment(state: &mut WalkState, relative: Option<Pitch>) {
     state.in_relative = relative.is_some();
     state.relative_ref = relative;
     state.prev_pitch = relative;
@@ -1515,7 +1618,7 @@ fn enter_assignment(state: &mut WalkState, relative: Option<Pitch>) {
 
 /// Walk a variable's body in isolation, from position 0, and capture what it
 /// defines: the parts it built (`as_parts`), or its music as a timeline.
-fn capture_variable<R>(
+pub(super) fn capture_variable<R>(
     state: &mut WalkState,
     as_parts: bool,
     block: Option<(usize, usize, crate::ir::language::PitchLanguage)>,
@@ -1526,6 +1629,7 @@ fn capture_variable<R>(
     // The variable's own music: the voice using it takes it over.
     let saved_tags = (state.voice_tag, state.last_tag);
     state.voice_tag = super::state::CAPTURE_VOICE;
+    let saved_staff = state.voice_staff.remove(&super::state::CAPTURE_VOICE);
     let saved_pos = (state.pos, state.voice_start, state.origin);
     // Parts a variable defines are numbered where it is used.
     let saved_counter = state.part_counter;
@@ -1546,6 +1650,12 @@ fn capture_variable<R>(
 
     let parts = std::mem::replace(&mut state.parts, saved_parts);
     (state.voice_tag, state.last_tag) = saved_tags;
+    let staff_after = state.voice_staff.remove(&super::state::CAPTURE_VOICE);
+    if let Some(change) = saved_staff {
+        state
+            .voice_staff
+            .insert(super::state::CAPTURE_VOICE, change);
+    }
     (state.pos, state.voice_start, state.origin) = saved_pos;
     state.part_counter = saved_counter;
     // Restore state so variable definitions don't leak context
@@ -1567,6 +1677,8 @@ fn capture_variable<R>(
             len,
             main_lane,
             block,
+            dealt: None,
+            staff_after,
         }
     };
     (def, result)

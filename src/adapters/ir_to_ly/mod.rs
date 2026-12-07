@@ -15,6 +15,8 @@ mod parts;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use crate::ir::duration::Frac;
 use crate::ir::language::{PitchLanguage, PitchMode};
 use crate::ir::music::MusicDocument;
@@ -390,11 +392,12 @@ pub(super) fn bar_voices(
     measure: &crate::ir::measure::Measure,
     staff_filter: Option<u8>,
     lead: Option<u8>,
+    homes: &HashMap<u8, u8>,
 ) -> Vec<usize> {
     let mut out: Vec<usize> = (0..measure.voices.len())
         .filter(|&i| {
             let v = &measure.voices[i];
-            staff_filter.is_none_or(|sf| voice_matches_staff(v, sf) && voice_has_content(v))
+            staff_filter.is_none_or(|sf| voice_matches_staff(v, sf, homes) && voice_has_content(v))
         })
         .collect();
     if let Some(at) = out
@@ -416,22 +419,59 @@ fn voice_has_content(voice: &Voice) -> bool {
     })
 }
 
-fn element_staff(elem: &VoiceElement) -> u8 {
-    match elem {
-        VoiceElement::Note(n) => n.staff,
-        VoiceElement::Rest(r) => r.staff,
-        VoiceElement::Chord(c) => c.staff,
+/// The staff each voice number of `part` is on: the one most of its sounding
+/// time is on across the part (the first such staff on a tie). This writer
+/// writes no `\change Staff` yet, so a voice whose notes cross staves in a bar
+/// is written on this staff, where its other bars are: LilyPond plays a
+/// voice's dynamics in its Voice, so a bar moved to the other staff would play
+/// that staff's.
+pub(super) fn voice_homes(part: &Part) -> HashMap<u8, u8> {
+    let mut time: Vec<(u8, u8, Frac)> = Vec::new();
+    for v in part.measures.iter().flat_map(|m| &m.voices) {
+        for e in &v.elements {
+            let staff = e.staff();
+            if staff == 0 || matches!(e, VoiceElement::Rest(r) if r.is_spacer) {
+                continue;
+            }
+            match time
+                .iter_mut()
+                .find(|(n, s, _)| (*n, *s) == (v.number, staff))
+            {
+                Some((_, _, t)) => *t += e.metric_duration(),
+                None => time.push((v.number, staff, e.metric_duration())),
+            }
+        }
     }
+    let mut homes: HashMap<u8, (u8, Frac)> = HashMap::new();
+    for (number, staff, t) in time {
+        match homes.get(&number) {
+            Some(&(_, best)) if best >= t => {}
+            _ => {
+                homes.insert(number, (staff, t));
+            }
+        }
+    }
+    homes.into_iter().map(|(n, (s, _))| (n, s)).collect()
 }
 
-/// A voice is assigned to exactly one staff — its *primary* staff, the staff
-/// of its first element carrying staff info. A voice whose notes span multiple
-/// staves (cross-staff) thus belongs to one staff only, instead of being
-/// duplicated into every staff it touches. A voice with no staff info (e.g. a
-/// single-staff part) matches every staff.
-fn voice_matches_staff(voice: &Voice, staff_num: u8) -> bool {
-    match voice.elements.iter().map(element_staff).find(|&s| s != 0) {
-        Some(primary) => primary == staff_num,
-        None => true,
-    }
+/// A voice is assigned to exactly one staff in a bar — the staff all its
+/// elements carrying staff info are on, or, when they cross staves, its home
+/// ([`voice_homes`]). A voice whose notes span multiple staves thus belongs to
+/// one staff only, instead of being duplicated into every staff it touches. A
+/// voice with no staff info (e.g. a single-staff part) matches every staff.
+fn voice_matches_staff(voice: &Voice, staff_num: u8, homes: &HashMap<u8, u8>) -> bool {
+    let mut staves = voice
+        .elements
+        .iter()
+        .map(VoiceElement::staff)
+        .filter(|&s| s != 0);
+    let Some(first) = staves.next() else {
+        return true;
+    };
+    let primary = if staves.all(|s| s == first) {
+        first
+    } else {
+        homes.get(&voice.number).copied().unwrap_or(first)
+    };
+    primary == staff_num
 }

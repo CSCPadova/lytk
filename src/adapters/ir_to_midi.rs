@@ -723,17 +723,7 @@ impl Player<'_> {
         if self.staves <= 1 {
             return self.staff;
         }
-        v.elements
-            .iter()
-            .find(|e| !matches!(e, VoiceElement::Rest(r) if r.is_spacer))
-            .or(v.elements.first())
-            .map(|e| match e {
-                VoiceElement::Note(n) => n.staff,
-                VoiceElement::Rest(r) => r.staff,
-                VoiceElement::Chord(c) => c.staff,
-            })
-            .filter(|s| *s > 0)
-            .unwrap_or(1)
+        v.staff().unwrap_or(1)
     }
 
     fn on_staff(&self, staff: u8) -> bool {

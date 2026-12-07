@@ -2354,3 +2354,22 @@ fn the_meter_is_the_scores() {
         "{ly}"
     );
 }
+
+#[test]
+fn a_voice_crossing_staves_stays_on_its_own() {
+    // This writer writes no `\change Staff`: a voice that spends most of a
+    // bar on the other staff is written on its own, where LilyPond plays its
+    // dynamics, not moved there for the bar.
+    let src = r#"\score { \new PianoStaff <<
+        \new Staff = "upper" { e''1 | \change Staff = "lower" c4 d e \change Staff = "upper" f''4 | }
+        \new Staff = "lower" { \clef bass g,1 | a,1 | } >> }"#;
+    use crate::adapters::ToIrAdapter;
+    let score = crate::adapters::ly_to_ir::LyToIrAdapter::new()
+        .convert_str(src)
+        .expect("reads");
+    let ly = IrToLyAdapter::new().convert(&score).unwrap();
+    let lower = &ly[ly.find("StaffII = {").expect("a second staff")..];
+    let upper = &ly[..ly.find("StaffII = {").unwrap()];
+    assert!(upper.contains("c4 d4 e4 f''4"), "{ly}");
+    assert!(!lower.contains("c4"), "{ly}");
+}

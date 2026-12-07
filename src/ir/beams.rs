@@ -94,7 +94,7 @@ fn engrave_part(part: &mut Part) {
         for (vi, v) in measure.voices.iter().enumerate() {
             if v.elements.iter().any(sounds) {
                 on_staff
-                    .entry(voice_staff(&v.elements))
+                    .entry(v.staff().unwrap_or(1))
                     .or_default()
                     .push((v.number, vi));
             }
@@ -115,13 +115,18 @@ fn engrave_part(part: &mut Part) {
             .collect();
         changes.sort_by_key(|c| c.1);
         for (vi, voice) in measure.voices.iter_mut().enumerate() {
-            let staff = voice_staff(&voice.elements);
-            // Each element's middle line: the clef in force where it starts.
+            let home = voice.staff().unwrap_or(1);
+            // Each element's middle line: the clef in force on its staff (a
+            // cross-staff note's own) where it starts.
             let mut at = Frac::from_integer(0);
             let middles: Vec<i32> = voice
                 .elements
                 .iter()
                 .map(|e| {
+                    let staff = match e.staff() {
+                        0 => home,
+                        s => s,
+                    };
                     let clef = changes
                         .iter()
                         .rev()
@@ -147,14 +152,6 @@ fn engrave_part(part: &mut Part) {
 
 fn sounds(e: &VoiceElement) -> bool {
     !matches!(e, VoiceElement::Rest(r) if r.is_spacer)
-}
-
-fn voice_staff(elements: &[VoiceElement]) -> u8 {
-    elements
-        .iter()
-        .map(VoiceElement::staff)
-        .find(|&s| s != 0)
-        .unwrap_or(1)
 }
 
 /// The note that carries an element's beams (a chord's first).
