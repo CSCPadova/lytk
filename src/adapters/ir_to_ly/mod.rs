@@ -88,8 +88,8 @@ impl Default for IrToLyAdapter {
 impl FromIrAdapter for IrToLyAdapter {
     fn convert(&self, score: &Score) -> Result<String> {
         // A note's marks are written on it (`c4\\f`).
-        let sunk = crate::ir::marks::sunk(score);
-        let score: &Score = &sunk;
+        let score = crate::ir::voice::settled(crate::ir::marks::sunk(score));
+        let score: &Score = &score;
         // Resolve language: prefer score metadata, fall back to adapter config
         let lang = score.metadata.pitch_language.unwrap_or(self.language);
         let mode = score.metadata.pitch_mode;
@@ -416,22 +416,8 @@ fn voice_has_content(voice: &Voice) -> bool {
     })
 }
 
-fn element_staff(elem: &VoiceElement) -> u8 {
-    match elem {
-        VoiceElement::Note(n) => n.staff,
-        VoiceElement::Rest(r) => r.staff,
-        VoiceElement::Chord(c) => c.staff,
-    }
-}
-
-/// A voice is assigned to exactly one staff — its *primary* staff, the staff
-/// of its first element carrying staff info. A voice whose notes span multiple
-/// staves (cross-staff) thus belongs to one staff only, instead of being
-/// duplicated into every staff it touches. A voice with no staff info (e.g. a
-/// single-staff part) matches every staff.
+/// A bar's voice is on one staff ([`crate::ir::voice::settled`]); one with no
+/// staff info (e.g. a single-staff part) matches every staff.
 fn voice_matches_staff(voice: &Voice, staff_num: u8) -> bool {
-    match voice.elements.iter().map(element_staff).find(|&s| s != 0) {
-        Some(primary) => primary == staff_num,
-        None => true,
-    }
+    voice.staff().is_none_or(|s| s == staff_num)
 }

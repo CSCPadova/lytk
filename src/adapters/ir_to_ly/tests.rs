@@ -2354,3 +2354,39 @@ fn the_meter_is_the_scores() {
         "{ly}"
     );
 }
+
+#[test]
+fn a_voice_crossing_staves_stays_on_its_own() {
+    // This writer writes no `\change Staff`: a voice that spends most of a
+    // bar on the other staff is written on its own, where LilyPond plays its
+    // dynamics, not moved there for the bar.
+    let src = r#"\score { \new PianoStaff <<
+        \new Staff = "upper" { e''1 | \change Staff = "lower" c4 d e \change Staff = "upper" f''4 | }
+        \new Staff = "lower" { \clef bass g,1 | a,1 | } >> }"#;
+    use crate::adapters::ToIrAdapter;
+    let score = crate::adapters::ly_to_ir::LyToIrAdapter::new()
+        .convert_str(src)
+        .expect("reads");
+    let ly = IrToLyAdapter::new().convert(&score).unwrap();
+    let lower = &ly[ly.find("StaffII = {").expect("a second staff")..];
+    let upper = &ly[..ly.find("StaffII = {").unwrap()];
+    assert!(upper.contains("c4 d4 e4 f''4"), "{ly}");
+    assert!(!lower.contains("c4"), "{ly}");
+}
+
+#[test]
+fn a_tie_over_a_staff_change_is_written_on_one_staff() {
+    // LilyPond ties no note to another staff's: the bar stays where the tie
+    // began, whatever staff the rest of it is on.
+    let src = r#"\score { \new PianoStaff <<
+        \new Staff = "upper" { e''1 | e''1 | e''1 | }
+        \new Staff = "lower" { \clef bass a1 ~ | a4 \change Staff = "upper" c'2. | d'1 | } >> }"#;
+    use crate::adapters::ToIrAdapter;
+    let score = crate::adapters::ly_to_ir::LyToIrAdapter::new()
+        .convert_str(src)
+        .expect("reads");
+    let ly = IrToLyAdapter::new().convert(&score).unwrap();
+    let (upper, lower) = ly.split_at(ly.find("StaffII = {").expect("a second staff"));
+    assert!(lower.contains("a1~") && lower.contains("a4 c'2."), "{ly}");
+    assert!(upper.contains("d'1") && !upper.contains("a4"), "{ly}");
+}

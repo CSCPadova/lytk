@@ -34,7 +34,7 @@ const ORACLE_ON_OFF: usize = 11650;
 // `\new Dynamics` staff (chopin_n, pedal, repeats): LilyPond doesn't perform
 // them (its Dynamics context has only the pedal performer), lytk plays them
 // on the part's notes.
-const ORACLE_FULL: usize = 9935;
+const ORACLE_FULL: usize = 9991;
 /// Fixtures whose lytk LilyPond output compiles (LilyPond 2.22.1, 2026-09-26).
 const ORACLE_COMPILED: usize = 148;
 /// Syllables LilyPond sings where lytk's IR has them, writing lytk's

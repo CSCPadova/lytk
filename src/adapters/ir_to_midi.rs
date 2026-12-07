@@ -103,8 +103,8 @@ impl IrToMidiAdapter {
     /// Render a score to raw MIDI bytes.
     pub fn convert_bytes(&self, score: &Score) -> Result<Vec<u8>> {
         // A note's dynamics play in its voice only.
-        let sunk = crate::ir::marks::sunk(score);
-        let score: &Score = &sunk;
+        let score = crate::ir::voice::settled(crate::ir::marks::sunk(score));
+        let score: &Score = &score;
         let parts = score.parts();
         let bars = Bars::new(&parts, self.unfold_repeats);
         let tempo = TempoMap::new(&parts, &bars);
@@ -723,17 +723,7 @@ impl Player<'_> {
         if self.staves <= 1 {
             return self.staff;
         }
-        v.elements
-            .iter()
-            .find(|e| !matches!(e, VoiceElement::Rest(r) if r.is_spacer))
-            .or(v.elements.first())
-            .map(|e| match e {
-                VoiceElement::Note(n) => n.staff,
-                VoiceElement::Rest(r) => r.staff,
-                VoiceElement::Chord(c) => c.staff,
-            })
-            .filter(|s| *s > 0)
-            .unwrap_or(1)
+        v.staff().unwrap_or(1)
     }
 
     fn on_staff(&self, staff: u8) -> bool {
@@ -2024,6 +2014,22 @@ mod tests {
     fn tied_chord_sounds_once() {
         let (notes, _) = play_ly(r"{ <c' e'>2~ <c' e'>2 }");
         assert_eq!(notes, vec![(0, 1536, 60, 90), (0, 1536, 64, 90)]);
+    }
+
+    #[test]
+    fn a_tie_over_a_staff_change_sounds_once() {
+        // Bach's sinfonia BWV 797 on Mutopia: tied into a bar that crosses to
+        // the other staff, the note was struck again in that staff's track.
+        let (notes, _) = play_ly(
+            r#"\new PianoStaff << \new Staff = "up" { s1 s1 s1 } \new Staff = "down" {
+            c2 a2 ~ | a4 \change Staff = "up" c'2. ~ | c'1 } >>"#,
+        );
+        let spans: Vec<_> = notes.iter().map(|n| (n.0, n.1, n.2)).collect();
+        assert_eq!(
+            spans,
+            [(0, 768, 48), (768, 1920, 57), (1920, 4608, 60)],
+            "{notes:?}"
+        );
     }
 
     #[test]

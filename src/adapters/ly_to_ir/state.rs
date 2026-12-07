@@ -27,6 +27,9 @@ pub(super) struct PartBuild {
     /// Name, instrument and staff count; `measures` stays empty until assembly.
     pub(super) part: Part,
     pub(super) tl: Timeline,
+    /// The context's name (`\new Staff = "upper"`), which `\change Staff`
+    /// names; empty when it has none.
+    pub(super) id: String,
     /// Stable identity: voice names and `\addlyrics` point here, and survive
     /// the part being folded into a PianoStaff.
     pub(super) uid: u32,
@@ -47,6 +50,12 @@ pub(super) enum VarDef {
         /// inside `\relative` can read it again there (see `resolve_variable`),
         /// in the pitch language of its definition.
         block: Option<(usize, usize, PitchLanguage)>,
+        /// A `\parallelMusic` voice: the block deals this many voices, and
+        /// this is the voice's number, from 0.
+        dealt: Option<(usize, usize)>,
+        /// The staff a `\change Staff` in it left its voice on (see
+        /// [`WalkState::voice_staff`]), which the voice using it is on after.
+        staff_after: Option<u32>,
     },
     /// Variable contained `\figuremode { ... }` — stores flat stream of entries.
     FiguredBass(Vec<FiguredBassEntry>),
@@ -62,6 +71,18 @@ pub(super) const MAX_ELEMENTS: u64 = 500_000;
 /// The voice tag of a variable's own music while it is defined: the voice
 /// that uses it takes it over.
 pub(super) const CAPTURE_VOICE: u32 = u32::MAX;
+/// The staff of a variable's own music written before any `\change Staff`
+/// in it: the staff of the voice that uses it.
+pub(super) const CAPTURE_STAFF: u32 = u32::MAX;
+
+/// A staff name a `\change Staff` asked for.
+pub(super) struct StaffChange {
+    pub(super) name: String,
+    /// The bytes of the first `\change`'s name, which a report points at.
+    pub(super) at: (usize, usize),
+    /// Whether it was reported as naming no staff of its group.
+    pub(super) reported: bool,
+}
 pub(super) const MAX_WHOLE_NOTES: i64 = 100_000;
 /// Octaves a pitch may lie in (middle C is octave 4; MIDI reaches -1..=9).
 /// Far wider than music: LilyPond's own regression tests climb to octave 22
@@ -141,6 +162,14 @@ pub(super) struct WalkState<'src> {
     pub(super) next_tag: u32,
     /// Voice name → its tag.
     pub(super) voice_tags: HashMap<String, u32>,
+    /// The staff names `\change Staff` asked for: an element's
+    /// `staff_change` is its index here plus 1.
+    pub(super) staff_changes: Vec<StaffChange>,
+    /// The context (`Staff`, …) whose music is being read, and its name.
+    pub(super) enclosing: Option<(String, String)>,
+    /// Voice tag → the staff a `\change Staff` moved that voice to (as an
+    /// element's `staff_change`); a voice not here is on its own staff.
+    pub(super) voice_staff: HashMap<u32, u32>,
     /// The notes of each NullVoice (by tag), at their places: lyrics sung on
     /// it go on the score's notes starting with them.
     pub(super) null_voices: HashMap<u32, Vec<(Frac, VoiceElement)>>,
@@ -238,6 +267,11 @@ pub(super) struct WalkState<'src> {
     pub(super) book_header: Vec<(String, String)>,
     /// Above 0 inside `\drummode` music: words are drum names.
     pub(super) drum_mode: u32,
+    /// The `\parallelMusic` block being read, which bar checks split.
+    pub(super) deal: Option<super::parallel::Deal>,
+    /// `\parallelMusic` blocks being read, one inside the other (variables
+    /// read again inside one too), against nesting them.
+    pub(super) dealing: u32,
 }
 
 impl<'src> WalkState<'src> {
@@ -259,6 +293,9 @@ impl<'src> WalkState<'src> {
             last_tag: 0,
             next_tag: 1,
             voice_tags: HashMap::new(),
+            staff_changes: Vec::new(),
+            enclosing: None,
+            voice_staff: HashMap::new(),
             null_voices: HashMap::new(),
             pos: Frac::from_integer(0),
             voice_start: Frac::from_integer(0),
@@ -304,6 +341,8 @@ impl<'src> WalkState<'src> {
             later_movements: Vec::new(),
             book_header: Vec::new(),
             drum_mode: 0,
+            deal: None,
+            dealing: 0,
         }
     }
 
@@ -502,10 +541,11 @@ impl<'src> WalkState<'src> {
         if !self.spend(1) {
             return;
         }
-        // The voice the note is sung in.
+        // The voice the note is sung in, and the staff that voice is on.
         for n in elem.notes_mut() {
             n.lyric_voice = self.voice_tag;
         }
+        elem.set_staff_change(self.staff_change());
         self.last_tag = self.voice_tag;
         // Apply active tuplet ratio to the element's duration. For nested
         // tuplets the effective scaling is the product of every enclosing
@@ -634,6 +674,7 @@ impl<'src> WalkState<'src> {
             context: context.to_string(),
             part,
             tl: Timeline::default(),
+            id: String::new(),
             uid: self.next_uid,
         });
     }
@@ -642,6 +683,100 @@ impl<'src> WalkState<'src> {
     pub(super) fn fresh_tag(&mut self) -> u32 {
         self.next_tag += 1;
         self.next_tag
+    }
+
+    /// The staff the current voice is on, as an element's `staff_change`.
+    pub(super) fn staff_change(&self) -> u32 {
+        match self.voice_staff.get(&self.voice_tag) {
+            Some(&change) => change,
+            None if self.voice_tag == CAPTURE_VOICE => CAPTURE_STAFF,
+            None => 0,
+        }
+    }
+
+    /// A new Voice opened in the current one, which LilyPond creates in the
+    /// staff the current one is on.
+    pub(super) fn open_voice(&mut self) {
+        let change = self.staff_change();
+        self.voice_tag = self.fresh_tag();
+        if change != 0 {
+            self.voice_staff.insert(self.voice_tag, change);
+        }
+    }
+
+    /// The staff names `\change Staff` moves music of `parts` to.
+    pub(super) fn staff_change_targets(&self, parts: &[PartBuild]) -> HashSet<String> {
+        parts
+            .iter()
+            .flat_map(|pb| pb.tl.lanes.values().flatten())
+            .filter_map(|(_, e)| {
+                let k = (e.staff_change() as usize).checked_sub(1)?;
+                self.staff_changes.get(k).map(|c| c.name.clone())
+            })
+            .collect()
+    }
+
+    /// Put each element of `tl` that a `\change Staff` moved on the staff it
+    /// names (`staves`: the group's staff names and numbers), and forget the
+    /// change. A name no staff of the group has is reported once, and its
+    /// music stays on its own staff.
+    pub(super) fn place_staff_changes(&mut self, tl: &mut Timeline, staves: &HashMap<String, u8>) {
+        let mut unknown = Vec::new();
+        for (_, e) in tl.lanes.values_mut().flatten() {
+            let change = e.staff_change();
+            if change == 0 {
+                continue;
+            }
+            e.set_staff_change(0);
+            let Some(asked) = (change as usize)
+                .checked_sub(1)
+                .and_then(|k| self.staff_changes.get_mut(k))
+            else {
+                continue;
+            };
+            match staves.get(&asked.name) {
+                Some(&staff) => crate::ir::timeline::set_staff(e, staff),
+                None if !asked.reported => {
+                    asked.reported = true;
+                    unknown.push((asked.name.clone(), asked.at));
+                }
+                None => {}
+            }
+        }
+        for (name, (start, end)) in unknown {
+            if let Some(node) = self
+                .root
+                .and_then(|r| r.descendant_for_byte_range(start, end))
+            {
+                self.warn(
+                    node,
+                    "change-staff",
+                    format!(
+                        "no other staff of this PianoStaff or GrandStaff is named \"{name}\": \
+                         the music stays on its own staff"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `\change Staff = "name"` (`node` is the name): the current voice is
+    /// on that staff from here on.
+    pub(super) fn change_staff(&mut self, name: String, node: Node) {
+        let k = match self.staff_changes.iter().position(|c| c.name == name) {
+            Some(k) => k,
+            None => {
+                self.staff_changes.push(StaffChange {
+                    name,
+                    at: (node.start_byte(), node.end_byte()),
+                    reported: false,
+                });
+                self.staff_changes.len() - 1
+            }
+        };
+        // At most one per `\change` in the source, which is far below u32.
+        let change = u32::try_from(k + 1).unwrap_or(CAPTURE_STAFF - 1);
+        self.voice_staff.insert(self.voice_tag, change);
     }
 
     /// Fresh identity for a part copied in from a variable.
@@ -658,6 +793,9 @@ impl<'src> WalkState<'src> {
             part.name = name.to_string();
         }
         self.push_part(context, part);
+        if let Some(pb) = self.parts.last_mut() {
+            pb.id = name.to_string();
+        }
         // A staff's music is its own voice.
         self.voice_tag = self.fresh_tag();
         let origin = self.origin;
@@ -733,10 +871,11 @@ impl<'src> WalkState<'src> {
         {
             if let Some(VarDef::Music {
                 block: Some((start, end, language)),
+                dealt,
                 ..
             }) = self.definitions.get(name)
             {
-                let (start, end, language) = (*start, *end, *language);
+                let (start, end, language, dealt) = (*start, *end, *language, *dealt);
                 let node = self
                     .root
                     .and_then(|r| r.descendant_for_byte_range(start, end));
@@ -750,7 +889,16 @@ impl<'src> WalkState<'src> {
                     self.var_depth += 1;
                     self.rewalking.push(name.to_string());
                     let outer = std::mem::replace(&mut self.language, language);
-                    super::music::walk_music_block(self, block);
+                    // A `\parallelMusic` voice is its segments of the block;
+                    // a bar check in other music read again splits nothing.
+                    super::parallel::undealt(self, |state| match dealt {
+                        Some((voices, voice)) => {
+                            super::parallel::deal(state, voices, voice, |state| {
+                                super::music::walk_music_block(state, block)
+                            });
+                        }
+                        None => super::music::walk_music_block(state, block),
+                    });
                     self.language = outer;
                     self.rewalking.pop();
                     self.var_depth -= 1;
@@ -763,10 +911,15 @@ impl<'src> WalkState<'src> {
         // Every copy counts against the budget: definitions that double the
         // previous one (`b = { \a \a }`, `c = { \b \b }`, …) grow as 2^n.
         if let Some(VarDef::Music {
-            len, main_lane, tl, ..
+            len,
+            main_lane,
+            tl,
+            staff_after,
+            ..
         }) = self.definitions.get(name)
         {
-            let (len, main_lane, count) = (*len, *main_lane, tl.element_count());
+            let (len, main_lane, count, staff_after) =
+                (*len, *main_lane, tl.element_count(), *staff_after);
             if !self.spend(count as u64) {
                 return true;
             }
@@ -780,24 +933,47 @@ impl<'src> WalkState<'src> {
             let Some(VarDef::Music { tl, .. }) = self.definitions.get(name) else {
                 unreachable!()
             };
-            let tag = self.voice_tag;
+            let (tag, staff) = (self.voice_tag, self.staff_change());
+            // Its music written before any `\change Staff` in it is on the
+            // staff the voice using it is on: only that music, so it is
+            // copied first (an element left at `CAPTURE_STAFF` is on its
+            // voice's own staff, which a voice not moved is on anyway).
+            let restaff = staff != 0
+                && staff != CAPTURE_STAFF
+                && tl
+                    .lanes
+                    .values()
+                    .flatten()
+                    .any(|(_, e)| e.staff_change() == CAPTURE_STAFF);
             let part = self.parts.last_mut().expect("ensure_build made a part");
-            if semitones == 0 {
+            if semitones == 0 && !restaff {
                 part.tl.splice(tl, at, main_lane, lane);
             } else {
+                let mut tl = tl.clone();
                 // `\transpose c' c \m`: the music was read at its definition,
                 // outside this `\transpose`, so it is transposed here.
-                let mut tl = tl.clone();
-                transpose_notes(&mut tl, semitones);
+                if semitones != 0 {
+                    transpose_notes(&mut tl, semitones);
+                }
+                if restaff {
+                    for (_, e) in tl.lanes.values_mut().flatten() {
+                        if e.staff_change() == CAPTURE_STAFF {
+                            e.set_staff_change(staff);
+                        }
+                    }
+                }
                 part.tl.splice(&tl, at, main_lane, lane);
             }
             // The variable's own music is sung by the voice using it.
-            for e in part.tl.lanes.values_mut().flatten() {
-                for n in e.1.notes_mut() {
+            for (_, e) in part.tl.lanes.values_mut().flatten() {
+                for n in e.notes_mut() {
                     if n.lyric_voice == CAPTURE_VOICE {
                         n.lyric_voice = tag;
                     }
                 }
+            }
+            if let Some(change) = staff_after {
+                self.voice_staff.insert(tag, change);
             }
             self.last_tag = tag;
             self.pos = end;
@@ -818,6 +994,15 @@ impl<'src> WalkState<'src> {
                 let semitones = self.transpose_semitones();
                 for mut pb in parts {
                     pb.uid = self.fresh_uid();
+                    // An unnamed staff used inside a named one is that staff
+                    // (`upper = \context Staff { … }` used in
+                    // `\context Staff = "upper" { \upper }`), which
+                    // `\change Staff` names.
+                    if let Some((context, id)) = &self.enclosing {
+                        if pb.id.is_empty() && pb.context == *context {
+                            pb.id = id.clone();
+                        }
+                    }
                     if semitones != 0 {
                         transpose_notes(&mut pb.tl, semitones);
                     }

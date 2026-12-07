@@ -49,6 +49,9 @@ pub(crate) enum Event {
     CadenzaOff,
     /// `\partial d`: the bar in progress here has only `d` left.
     Partial(Frac),
+    /// `\set Timing.measurePosition = m`: the bar in progress here started
+    /// `m` ago, or for a negative `m` has only `-m` left (as `\partial -m`).
+    MeasurePosition(Frac),
 }
 
 /// Positioned content of one part (or of a variable, relative to 0).
@@ -300,6 +303,16 @@ impl Timeline {
                             }),
                         ));
                     }
+                    for text in r.text_directions {
+                        self.events.push((
+                            on,
+                            Event::direction(Direction {
+                                placement: text.placement,
+                                text: Some(text),
+                                ..Default::default()
+                            }),
+                        ));
+                    }
                 }
             }
         }
@@ -367,7 +380,7 @@ fn set_voice_number(e: &mut VoiceElement, n: u8) {
     }
 }
 
-fn set_staff(e: &mut VoiceElement, staff: u8) {
+pub(crate) fn set_staff(e: &mut VoiceElement, staff: u8) {
     match e {
         VoiceElement::Note(n) => n.staff = staff,
         VoiceElement::Rest(r) => r.staff = staff,
@@ -407,6 +420,8 @@ enum Ctl {
     CadenzaOff,
     Time(Frac, Option<TimeSignature>),
     Partial(Frac),
+    /// How far into its bar this is (see [`Event::MeasurePosition`]).
+    Position(Frac),
     CadenzaOn,
     Barline,
 }
@@ -416,7 +431,7 @@ impl Ctl {
         match self {
             Ctl::CadenzaOff => 0,
             Ctl::Time(..) => 1,
-            Ctl::Partial(_) => 2,
+            Ctl::Partial(_) | Ctl::Position(_) => 2,
             Ctl::CadenzaOn => 3,
             Ctl::Barline => 4,
         }
@@ -446,7 +461,10 @@ impl Grid {
             end = end.max(tl.end());
             let onsets = tl.lanes.values().flat_map(|l| l.iter().map(|(on, _)| *on));
             let openers = tl.events.iter().filter_map(|(p, ev)| match ev {
-                Event::RightBarline(_) | Event::CadenzaOff | Event::Partial(_) => None,
+                Event::RightBarline(_)
+                | Event::CadenzaOff
+                | Event::Partial(_)
+                | Event::MeasurePosition(_) => None,
                 Event::Direction(d) if d.layout_break.is_some() => None,
                 _ => Some(*p),
             });
@@ -456,6 +474,7 @@ impl Grid {
                     Event::Time(ts) => Ctl::Time(ts.beats_fraction(), Some(ts.clone())),
                     Event::MeasureLength(len) => Ctl::Time(*len, None),
                     Event::Partial(d) => Ctl::Partial(*d),
+                    Event::MeasurePosition(m) => Ctl::Position(*m),
                     Event::CadenzaOn => Ctl::CadenzaOn,
                     Event::CadenzaOff => Ctl::CadenzaOff,
                     Event::LeftBarline(_) | Event::RightBarline(_) => Ctl::Barline,
@@ -473,23 +492,43 @@ impl Grid {
         let mut anchor = zero(); // a bar line falls here and every bar_len after
         let mut free_from: Option<Frac> = None;
         let mut pickup = false;
-        // Meter-grid bar lines in (from, to).
+        // Meter-grid bar lines in (from, to]. A line out of `i64`'s reach
+        // (an anchor and a meter with large denominators) ends them rather
+        // than overflow.
         let grid_lines =
             |cuts: &mut Vec<Frac>, anchor: Frac, bar_len: Frac, from: Frac, to: Frac| {
                 if bar_len <= zero() {
                     return;
                 }
+                let next = |b: Frac| num::CheckedAdd::checked_add(&b, &bar_len);
                 let mut b = anchor;
                 if b <= from {
-                    let n = ((from - anchor) / bar_len).to_integer();
-                    b = anchor + bar_len * Frac::from_integer(n);
+                    let first = num::CheckedSub::checked_sub(&from, &anchor)
+                        .and_then(|gap| num::CheckedDiv::checked_div(&gap, &bar_len))
+                        .and_then(|bars| {
+                            num::CheckedMul::checked_mul(
+                                &bar_len,
+                                &Frac::from_integer(bars.to_integer()),
+                            )
+                        })
+                        .and_then(|span| num::CheckedAdd::checked_add(&anchor, &span));
+                    let Some(first) = first else {
+                        return;
+                    };
+                    b = first;
                     while b <= from {
-                        b += bar_len;
+                        let Some(n) = next(b) else {
+                            return;
+                        };
+                        b = n;
                     }
                 }
-                while b < to && cuts.len() <= MAX_BARS {
+                while b <= to && cuts.len() <= MAX_BARS {
                     cuts.push(b);
-                    b += bar_len;
+                    let Some(n) = next(b) else {
+                        return;
+                    };
+                    b = n;
                 }
             };
 
@@ -518,11 +557,33 @@ impl Grid {
                     }
                 }
                 Ctl::Partial(d) => {
+                    let Some(line) = num::CheckedAdd::checked_add(&p, &d) else {
+                        continue;
+                    };
                     if p == zero() && d < bar_len {
                         pickup = true;
                     }
-                    anchor = p + d;
-                    cuts.push(p + d);
+                    anchor = line;
+                    cuts.push(line);
+                }
+                Ctl::Position(m) => {
+                    // A bar line fell at `p - m`, and falls every bar after;
+                    // one at or after `p` is drawn there.
+                    let Some(line) = num::CheckedSub::checked_sub(&p, &m) else {
+                        continue;
+                    };
+                    let left = if m <= zero() {
+                        Some(-m)
+                    } else {
+                        num::CheckedSub::checked_sub(&bar_len, &m)
+                    };
+                    if p == zero() && left.is_some_and(|l| l > zero() && l < bar_len) {
+                        pickup = true;
+                    }
+                    anchor = line;
+                    if m <= zero() {
+                        cuts.push(line);
+                    }
                 }
                 Ctl::CadenzaOn => {
                     if free_from.is_none() {
@@ -697,7 +758,11 @@ fn split_with(tl: Timeline, grid: &Grid, tie_over: bool) -> Vec<Measure> {
                 fb.offset = within;
                 measures[i].figured_bass.push(fb);
             }
-            Event::MeasureLength(_) | Event::CadenzaOn | Event::CadenzaOff | Event::Partial(_) => {}
+            Event::MeasureLength(_)
+            | Event::CadenzaOn
+            | Event::CadenzaOff
+            | Event::Partial(_)
+            | Event::MeasurePosition(_) => {}
         }
     }
 
@@ -708,7 +773,8 @@ fn split_with(tl: Timeline, grid: &Grid, tie_over: bool) -> Vec<Measure> {
         let mut current: Option<(usize, Vec<VoiceElement>)> = None;
         let mut cursor = zero(); // end of the lane's previous element
         let pieces = elems.into_iter().flat_map(|(on, e)| {
-            if tie_over {
+            // A spacer isn't seen: one past the bar line would only lengthen its bar.
+            if tie_over || matches!(&e, VoiceElement::Rest(r) if r.is_spacer) {
                 cut_at_bars(on, e, grid)
             } else {
                 vec![(on, e)]
@@ -951,6 +1017,45 @@ mod tests {
         // pickup 1/4, bar 1/4..4/4, split at 5/4, then the 3/4 grid from 1/4.
         assert_eq!(starts, vec![q(0), q(1), q(4), q(5), q(7), q(10)]);
         assert!(g.pickup);
+    }
+
+    #[test]
+    fn a_partial_on_a_bar_line_keeps_the_line() {
+        // `\time 3/4 c'2. \partial 4 d'4 e'2.`, or the position set there.
+        let q = |n| Frac::new(n, 4);
+        for ev in [
+            Event::Partial(q(1)),
+            Event::MeasurePosition(q(-1)),
+            Event::MeasurePosition(q(2)),
+        ] {
+            let mut tl = Timeline::default();
+            tl.add(zero(), Event::Time(ts(3, 4)));
+            tl.place_run(1, zero(), vec![note(3), note(1), note(3)]);
+            tl.add(q(3), ev);
+            let g = Grid::build([&tl]);
+            let bars = vec![(q(0), q(3)), (q(3), q(4)), (q(4), q(7))];
+            assert_eq!(g.bars, bars, "{:?}", tl.events);
+        }
+    }
+
+    #[test]
+    fn a_spacer_is_cut_at_the_bar_lines() {
+        // `\time 3/4 s1 c'2`: LilyPond's bars don't care how a skip is written.
+        let mut tl = Timeline::default();
+        tl.add(zero(), Event::Time(ts(3, 4)));
+        let run = vec![VoiceElement::spacer(Frac::new(1, 1), 1, 1), note(2)];
+        tl.place_run(1, zero(), run);
+        let g = Grid::build([&tl]);
+        let bars = split(tl, &g);
+        let len = |m: &Measure| {
+            m.voices[0]
+                .elements
+                .iter()
+                .map(|e| e.metric_duration())
+                .sum()
+        };
+        let lens: Vec<Frac> = bars.iter().map(len).collect();
+        assert_eq!(lens, vec![Frac::new(3, 4); 2]);
     }
 
     #[test]

@@ -31,6 +31,7 @@ mod lyrics;
 mod merge;
 mod modifiers;
 mod music;
+mod parallel;
 mod postprocess;
 mod state;
 mod syntax;
@@ -496,6 +497,9 @@ fn assemble_score(state: &mut state::WalkState) -> Option<Score> {
     }
     for pb in &mut parts {
         pb.tl.fold_spacer_lanes();
+        // A staff of no PianoStaff: `\change Staff` reaches only its own.
+        let own = std::iter::once((pb.id.clone(), 1)).collect();
+        state.place_staff_changes(&mut pb.tl, &own);
     }
 
     // Chord names attach to the first part with music, from its start.

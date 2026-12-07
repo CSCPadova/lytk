@@ -22,7 +22,9 @@ found converting OpenScore; 0.6.5 (2026-11-27) keeps the bars PDMX's
 conversion lost (a bar of `<forward>` alone, a staff silent in a bar),
 writes `\partial` for a bar that is not as long as its meter, and reads
 right the repeats and transpositions that checking Mutopia's scores against
-LilyPond's own MIDI found wrong (see the development log).
+LilyPond's own MIDI found wrong; 0.6.6 (2026-12-07), mostly Steve Motola's
+work, reads `\parallelMusic`, `\change Staff`, simultaneous music and rests
+as LilyPond does (see the development log).
 Next: the Python API as 0.7.0 (below).
 
 ## Previous status (2026-10-04, Epic M done: 0.5.0 released)

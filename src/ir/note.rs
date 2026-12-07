@@ -177,6 +177,11 @@ pub struct Note {
     /// written in, which `\lyricsto` follows. 0 in every score returned.
     #[serde(skip)]
     pub lyric_voice: u32,
+    /// While a LilyPond file is read: the staff a `\change Staff` moved the
+    /// note's voice to, by the reader's number for its name; 0 for the
+    /// voice's own staff, and in every score returned.
+    #[serde(skip)]
+    pub(crate) staff_change: u32,
 }
 
 impl Note {
@@ -216,6 +221,7 @@ impl Note {
             in_melisma: false,
             velocity: None,
             lyric_voice: 0,
+            staff_change: 0,
         }
     }
 }
@@ -263,6 +269,11 @@ pub struct Rest {
     pub(crate) dynamics: Vec<DynamicMark>,
     #[serde(skip)]
     pub(crate) wedges: Vec<Wedge>,
+    #[serde(skip)]
+    pub(crate) text_directions: Vec<super::direction::TextDirection>,
+    /// While a LilyPond file is read: as [`Note`]'s.
+    #[serde(skip)]
+    pub(crate) staff_change: u32,
 }
 
 impl Rest {
@@ -279,6 +290,8 @@ impl Rest {
             tuplet: None,
             dynamics: Vec::new(),
             wedges: Vec::new(),
+            text_directions: Vec::new(),
+            staff_change: 0,
         }
     }
 
@@ -360,6 +373,25 @@ impl VoiceElement {
             VoiceElement::Note(n) => n.staff,
             VoiceElement::Rest(r) => r.staff,
             VoiceElement::Chord(c) => c.staff,
+        }
+    }
+
+    /// While a LilyPond file is read: the staff a `\change Staff` moved the
+    /// element to (see [`Note`]'s `staff_change`).
+    pub(crate) fn staff_change(&self) -> u32 {
+        match self {
+            VoiceElement::Rest(r) => r.staff_change,
+            e => e.notes().first().map_or(0, |n| n.staff_change),
+        }
+    }
+
+    pub(crate) fn set_staff_change(&mut self, change: u32) {
+        match self {
+            VoiceElement::Rest(r) => r.staff_change = change,
+            e => e
+                .notes_mut()
+                .iter_mut()
+                .for_each(|n| n.staff_change = change),
         }
     }
 

@@ -385,37 +385,16 @@ pub(super) fn consume_transpose(state: &mut WalkState, children: &[Node], mut i:
 
     state.transpose_stack.push((from, to));
 
-    // Now look for the music block or escaped variable reference
-    while i < children.len() {
-        let node = children[i];
-        match node.kind() {
-            "expression_block" => {
-                walk_music_block(state, node);
-                i += 1;
-                break;
-            }
-            "escaped_word" => {
-                let text = state.text(node).to_string();
-                i += 1;
-                // Could be \relative, a variable ref, or another command
-                if text == "\\relative" {
-                    i = consume_relative(state, children, i);
-                } else if text == "\\transpose" {
-                    i = consume_transpose(state, children, i);
-                } else {
-                    let var_name = text.trim_start_matches('\\');
-                    state.resolve_variable(var_name);
-                }
-                break;
-            }
-            _ => {
-                i += 1;
-            }
-        }
+    // The music is whatever follows, as after `\relative`.
+    while children.get(i).is_some_and(|n| n.kind() == "comment") {
+        i += 1;
     }
-
+    let mut next = walk_body(state, children, i);
+    if next == i {
+        next = walk_one(state, children, i);
+    }
     state.transpose_stack.pop();
-    i
+    next
 }
 
 /// Helper: consume a single pitch (symbol + octave marks) for \transpose arguments.
