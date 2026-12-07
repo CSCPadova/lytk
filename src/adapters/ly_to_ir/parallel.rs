@@ -261,11 +261,18 @@ pub(super) fn consume_parallel_music(state: &mut WalkState, children: &[Node], i
     // Each voice starts from the settings before the block, and leaves them
     // as they were: the block is no music.
     let before = Settings::of(state);
+    // What a bare note and `q` repeat: every walk reads the same text.
+    let (duration, chord) = (
+        state.last_duration.clone(),
+        state.last_chord_pitches.clone(),
+    );
     for voice in 0..names.len() {
         if !state.spend(1) {
             return next;
         }
         before.restore(state);
+        state.last_duration = duration.clone();
+        state.last_chord_pitches.clone_from(&chord);
         let (mut def, (end, dealt)) = capture_variable(state, false, block, |state| {
             enter_assignment(state, None);
             deal(state, names.len(), voice, |state| {

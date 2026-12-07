@@ -34,8 +34,8 @@ pub fn lift_to_music(score: &Score) -> MusicDocument {
 /// Convert a `Score` to a bare `Music` tree.
 pub fn lift_score(score: &Score) -> Music {
     // A note's marks are its annotations.
-    let sunk = super::marks::sunk(score);
-    let score: &Score = &sunk;
+    let score = super::voice::settled(super::marks::sunk(score));
+    let score: &Score = &score;
     let mut parts = Vec::new();
 
     for child in &score.children {
@@ -677,6 +677,25 @@ mod tests {
         part.measures = measures;
         score.children.push(ScoreChild::Part(part));
         score
+    }
+
+    #[test]
+    fn a_voice_crossing_staves_is_lifted_on_its_own() {
+        // `lytk transpose` wrote the whole bar on the staff it starts on.
+        use crate::adapters::{ly_to_ir::LyToIrAdapter, ToIrAdapter};
+        fn notes(m: &Music) -> usize {
+            let within: usize = m.children().iter().chain(m.inner()).map(notes).sum();
+            within + usize::from(matches!(m, Music::Note { .. }))
+        }
+        let src = r#"\new PianoStaff << \new Staff = "up" {
+            e''1 | \change Staff = "down" c4 d \change Staff = "up" e'' f'' | g''1 }
+            \new Staff = "down" { \clef bass c,1 | c,1 | c,1 } >>"#;
+        let score = LyToIrAdapter::new().convert_str(src).unwrap();
+        let Music::Context { content, .. } = lift_score(&score) else {
+            panic!("a piano staff");
+        };
+        let staves: Vec<usize> = content.children().iter().map(notes).collect();
+        assert_eq!(staves, [6, 3]);
     }
 
     #[test]

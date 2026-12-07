@@ -54,11 +54,10 @@ pub(super) fn lyric_staff(part: &Part) -> Option<u8> {
 /// music writes first (the lyrics' voice when the bar has it, see
 /// `bar_voices`), without grace notes and rests.
 fn sung_notes(part: &Part, staff: Option<u8>, voice: u8) -> Vec<&Note> {
-    let homes = super::voice_homes(part);
     part.measures
         .iter()
         .filter_map(|m| {
-            super::bar_voices(m, staff, Some(voice), &homes)
+            super::bar_voices(m, staff, Some(voice))
                 .first()
                 .map(|&i| &m.voices[i].elements)
         })

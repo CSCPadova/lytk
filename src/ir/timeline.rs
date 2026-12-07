@@ -492,7 +492,7 @@ impl Grid {
         let mut anchor = zero(); // a bar line falls here and every bar_len after
         let mut free_from: Option<Frac> = None;
         let mut pickup = false;
-        // Meter-grid bar lines in (from, to). A line out of `i64`'s reach
+        // Meter-grid bar lines in (from, to]. A line out of `i64`'s reach
         // (an anchor and a meter with large denominators) ends them rather
         // than overflow.
         let grid_lines =
@@ -523,7 +523,7 @@ impl Grid {
                         b = n;
                     }
                 }
-                while b < to && cuts.len() <= MAX_BARS {
+                while b <= to && cuts.len() <= MAX_BARS {
                     cuts.push(b);
                     let Some(n) = next(b) else {
                         return;
@@ -773,7 +773,8 @@ fn split_with(tl: Timeline, grid: &Grid, tie_over: bool) -> Vec<Measure> {
         let mut current: Option<(usize, Vec<VoiceElement>)> = None;
         let mut cursor = zero(); // end of the lane's previous element
         let pieces = elems.into_iter().flat_map(|(on, e)| {
-            if tie_over {
+            // A spacer isn't seen: one past the bar line would only lengthen its bar.
+            if tie_over || matches!(&e, VoiceElement::Rest(r) if r.is_spacer) {
                 cut_at_bars(on, e, grid)
             } else {
                 vec![(on, e)]
@@ -1016,6 +1017,45 @@ mod tests {
         // pickup 1/4, bar 1/4..4/4, split at 5/4, then the 3/4 grid from 1/4.
         assert_eq!(starts, vec![q(0), q(1), q(4), q(5), q(7), q(10)]);
         assert!(g.pickup);
+    }
+
+    #[test]
+    fn a_partial_on_a_bar_line_keeps_the_line() {
+        // `\time 3/4 c'2. \partial 4 d'4 e'2.`, or the position set there.
+        let q = |n| Frac::new(n, 4);
+        for ev in [
+            Event::Partial(q(1)),
+            Event::MeasurePosition(q(-1)),
+            Event::MeasurePosition(q(2)),
+        ] {
+            let mut tl = Timeline::default();
+            tl.add(zero(), Event::Time(ts(3, 4)));
+            tl.place_run(1, zero(), vec![note(3), note(1), note(3)]);
+            tl.add(q(3), ev);
+            let g = Grid::build([&tl]);
+            let bars = vec![(q(0), q(3)), (q(3), q(4)), (q(4), q(7))];
+            assert_eq!(g.bars, bars, "{:?}", tl.events);
+        }
+    }
+
+    #[test]
+    fn a_spacer_is_cut_at_the_bar_lines() {
+        // `\time 3/4 s1 c'2`: LilyPond's bars don't care how a skip is written.
+        let mut tl = Timeline::default();
+        tl.add(zero(), Event::Time(ts(3, 4)));
+        let run = vec![VoiceElement::spacer(Frac::new(1, 1), 1, 1), note(2)];
+        tl.place_run(1, zero(), run);
+        let g = Grid::build([&tl]);
+        let bars = split(tl, &g);
+        let len = |m: &Measure| {
+            m.voices[0]
+                .elements
+                .iter()
+                .map(|e| e.metric_duration())
+                .sum()
+        };
+        let lens: Vec<Frac> = bars.iter().map(len).collect();
+        assert_eq!(lens, vec![Frac::new(3, 4); 2]);
     }
 
     #[test]

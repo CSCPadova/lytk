@@ -2373,3 +2373,20 @@ fn a_voice_crossing_staves_stays_on_its_own() {
     assert!(upper.contains("c4 d4 e4 f''4"), "{ly}");
     assert!(!lower.contains("c4"), "{ly}");
 }
+
+#[test]
+fn a_tie_over_a_staff_change_is_written_on_one_staff() {
+    // LilyPond ties no note to another staff's: the bar stays where the tie
+    // began, whatever staff the rest of it is on.
+    let src = r#"\score { \new PianoStaff <<
+        \new Staff = "upper" { e''1 | e''1 | e''1 | }
+        \new Staff = "lower" { \clef bass a1 ~ | a4 \change Staff = "upper" c'2. | d'1 | } >> }"#;
+    use crate::adapters::ToIrAdapter;
+    let score = crate::adapters::ly_to_ir::LyToIrAdapter::new()
+        .convert_str(src)
+        .expect("reads");
+    let ly = IrToLyAdapter::new().convert(&score).unwrap();
+    let (upper, lower) = ly.split_at(ly.find("StaffII = {").expect("a second staff"));
+    assert!(lower.contains("a1~") && lower.contains("a4 c'2."), "{ly}");
+    assert!(upper.contains("d'1") && !upper.contains("a4"), "{ly}");
+}

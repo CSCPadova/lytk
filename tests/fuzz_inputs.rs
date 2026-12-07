@@ -356,6 +356,10 @@ fn oversized_music_is_refused_quickly() {
         src.push_str(&format!("{} = {{ \\{} \\{} }}\n", w[1], w[0], w[0]));
     }
     assert!(refused(&src), "doubling variables");
+    // Twenty-six copies of a long one, never used either.
+    let mut src = String::from("long = { \\repeat unfold 5000 { c'4 d' e' f' } }\n");
+    src.extend((b'A'..=b'Z').map(|c| format!("copy{} = \\long\n", c as char)));
+    assert!(refused(&(src + "{ c'1 }")), "copied variables");
     assert!(start.elapsed().as_secs() < 30, "took {:?}", start.elapsed());
 }
 

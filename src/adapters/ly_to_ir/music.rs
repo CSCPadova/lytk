@@ -166,7 +166,12 @@ fn walk_block_contents(state: &mut WalkState, block: Node) {
     while i < children.len() {
         let node = children[i];
         match node.kind() {
-            "symbol" => {
+            // After a comment the grammar takes a note's octave check (`a='8`)
+            // for an assignment.
+            kind @ ("symbol" | "assignment_lhs")
+                if kind == "symbol"
+                    || parse_pitch_name(state.text(node), state.language).is_some() =>
+            {
                 let sym = state.text(node).to_string();
                 i = handle_symbol(state, &children, i, &sym);
                 continue;
@@ -340,16 +345,30 @@ fn handle_symbol(state: &mut WalkState, children: &[Node], i: usize, sym: &str) 
 
     match sym {
         "r" => {
-            // Regular rest; its *N/M factor carries forward, as a note's does
+            // Regular rest; its *N/M factor carries forward, as a note's does.
+            // *N is N rests, as `s` and `R` make it: `r1*8` fills its bars.
             let mut dur = consume_duration(state, children, &mut i);
+            let mut count = 1;
             if let Some(scale) = consume_duration_scale(state, children, &mut i) {
-                dur.base *= scale;
-                state.last_duration = dur.clone();
+                let mut scaled = dur.clone();
+                scaled.base *= scale;
+                state.last_duration = scaled.clone();
+                if scale.is_integer() && *scale.numer() > 0 {
+                    count = *scale.numer();
+                } else {
+                    dur = scaled;
+                }
             }
             let attachments = consume_attachments(state, children, &mut i);
-            let mut rest = Rest::new(dur);
+            let mut rest = Rest::new(dur.clone());
             apply_rest_attachments(&mut rest, &attachments);
             state.push_voice_element(VoiceElement::Rest(rest));
+            for _ in 1..count {
+                if state.stopped() {
+                    break;
+                }
+                state.push_voice_element(VoiceElement::Rest(Rest::new(dur.clone())));
+            }
         }
         "R" => {
             // Whole-measure rest, possibly with *N or *N/M or *N/M*K multiplier
@@ -405,6 +424,11 @@ fn handle_symbol(state: &mut WalkState, children: &[Node], i: usize, sym: &str) 
             //   (e.g. s1*3/4*3 = 3 spacer rests of 3/4 each).
             let mut dur = consume_duration(state, children, &mut i);
             let scale = consume_duration_scale(state, children, &mut i);
+            if let Some(frac) = scale {
+                // It carries forward, as a note's does.
+                state.last_duration = dur.clone();
+                state.last_duration.base *= frac;
+            }
             // Check for a second *N integer multiplier after a fractional scale
             let repeat_count = if matches!(&scale, Some(f) if *f.denom() != 1) {
                 consume_duration_scale(state, children, &mut i)

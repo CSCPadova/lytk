@@ -2590,6 +2590,33 @@ melB = { g'4 a' b' c'' }
         assert_eq!(*notes[2].pitch.alter.numer(), 1, "F# should have alter=1");
     }
 
+    /// `\transpose` takes any music, as `\relative` does: before a `<< … >>`,
+    /// a context or one note it looked on for a block, and the music was lost
+    /// (41 scores on Mutopia; Arne's "Uxbridge").
+    #[test]
+    fn transpose_takes_simultaneous_music_contexts_and_notes() {
+        for (src, expected) in [
+            (r"{ \transpose c d << { c'1 } \\ { e1 } >> }", [62, 54]),
+            (r"{ \transpose c d c'2 fis2 }", [62, 54]),
+            (
+                r"\score { \transpose c d \new ChoirStaff << \new Staff { c'1 } \new Staff { e1 } >> \layout { } }",
+                [62, 54],
+            ),
+        ] {
+            let score = LyToIrAdapter::new().convert_str(src).unwrap();
+            let pitches: Vec<i32> = score
+                .parts()
+                .iter()
+                .flat_map(|p| &p.measures)
+                .flat_map(|m| &m.voices)
+                .flat_map(|v| &v.elements)
+                .flat_map(VoiceElement::notes)
+                .map(|n| n.pitch.midi_number())
+                .collect();
+            assert_eq!(pitches, expected, "{src}");
+        }
+    }
+
     #[test]
     fn test_transpose_with_relative() {
         let adapter = LyToIrAdapter::new();
@@ -3551,6 +3578,32 @@ middle = { \inner e' f' }
         );
     }
 
+    /// So does a skip's: LilyPond plays `s4*2 b'` as a skip and a half note.
+    #[test]
+    fn a_skip_hands_on_its_duration_scale() {
+        let score = LyToIrAdapter::new()
+            .convert_str(r"{ \time 6/8 s8 s8*1/3 e' d' c' b a f'4. }")
+            .unwrap();
+        let measures = &score.parts()[0].measures;
+        assert_eq!(measures.len(), 1, "they fill one 6/8 bar");
+        assert_eq!(measures[0].voices[0].length(), Frac::new(3, 4));
+    }
+
+    /// `r2.*3` is three bars' rest, as `s2.*3` is: one rest that long would
+    /// overfill its bar, and every other part wait for it.
+    #[test]
+    fn a_rest_of_several_bars_fills_them() {
+        let score = LyToIrAdapter::new()
+            .convert_str(r"{ \time 3/4 r2.*3 c'2. }")
+            .unwrap();
+        let bars: Vec<Frac> = score.parts()[0]
+            .measures
+            .iter()
+            .map(|m| m.voices[0].length())
+            .collect();
+        assert_eq!(bars, vec![Frac::new(3, 4); 4]);
+    }
+
     /// `q` repeats the previous chord's pitches with a fresh duration.
     #[test]
     fn test_chord_repeat_q() {
@@ -4297,6 +4350,13 @@ mod relative_scope {
         // in a chord the note moves, and the next note follows the chord's first
         assert_eq!(midis(r"\relative c' { <c e g=''> c }"), [60, 64, 79, 60]);
         assert_eq!(midis(r"{ d'=''4 e }"), [62, 52]);
+        // the grammar takes these for assignments: the note was lost
+        // (Bach's BWV 829 and 817 on Mutopia)
+        assert_eq!(
+            midis("\\relative c' { c4 | % bar 2\na='8 b }"),
+            [60, 69, 71]
+        );
+        assert_eq!(midis("\\relative c' { s2. * 2\n | gis=4 a }"), [56, 57]);
     }
 
     /// `\octaveCheck c''` is no note: in relative mode the music goes on
@@ -4659,6 +4719,20 @@ mod parallel_music {
             lengths(&format!(r"{src}{{ \vB }}")),
             [Frac::new(1, 2), Frac::new(1, 8)]
         );
+    }
+
+    #[test]
+    fn every_voice_starts_from_the_duration_before_the_block() {
+        // The second voice's walk went on from the block's last duration:
+        // its e' and f' were half notes.
+        let src = "\\parallelMusic #'(vA vB) { c' d' | e' f' | g'2 | a'2 | }\n";
+        for voice in ["vA", "vB"] {
+            assert_eq!(
+                lengths(&format!(r"{src}{{ \{voice} }}")),
+                [Frac::new(1, 4), Frac::new(1, 4), Frac::new(1, 2)],
+                "{voice}"
+            );
+        }
     }
 
     #[test]
@@ -5143,6 +5217,24 @@ mod change_staff {
              \\new Staff = \"lower\" {{ \\clef bass \\down }} >> }}"
         );
         assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+    }
+
+    #[test]
+    fn a_staff_named_after_a_comment_is_found() {
+        // The grammar leaves the name out of the `\new` node there.
+        let src = format!(
+            "{CU_CL}\\score {{ \\new PianoStaff << \\new Staff = \"upper\" {{ c''4 \\cl c4 \\cu d''2 }}\n\
+             %% left hand\n\\new Staff = \"lower\" {{ \\clef bass g,1 }} >> }}"
+        );
+        assert_eq!(staves(&src), [(43, 2), (48, 2), (72, 1), (74, 1)]);
+        assert!(warnings(&src).is_empty());
+    }
+
+    #[test]
+    fn a_voice_name_after_a_comment_is_no_note() {
+        // Knjze's study no. VI on Mutopia: `\new Voice = C` was a low C.
+        let src = "\\new Staff << \\new Voice = A { e''1 }\n% bass\n\\new Voice = C { a1 } >>";
+        assert_eq!(staves(src), [(57, 1), (76, 1)]);
     }
 
     #[test]

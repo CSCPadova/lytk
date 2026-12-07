@@ -367,6 +367,14 @@ fn walk_top<'a>(state: &mut WalkState<'a>, parent: Node<'a>) {
                                         })
                                         .0
                                     } else {
+                                        let def = &state.definitions[other];
+                                        if let VarDef::Music { tl, .. } = def {
+                                            // A copy holds its music again.
+                                            let count = tl.element_count() as u64;
+                                            if !state.spend(count) {
+                                                return;
+                                            }
+                                        }
                                         state.definitions[other].clone()
                                     };
                                     state.definitions.insert(var_name, def);
@@ -1134,6 +1142,22 @@ pub(super) fn walk_context_body(
     context: &str,
     name: &str,
 ) -> usize {
+    // After a comment the grammar leaves `= name` out of the node: it comes
+    // next, and was read as music (`\new Voice = c { … }`, a note).
+    let mut name = name.to_string();
+    if children.get(i).is_some_and(|n| state.text(*n) == "=") {
+        i += 1;
+        match children.get(i) {
+            Some(n) if n.kind() == "string" => {
+                name = extract_string_value(state, *n);
+                i += 1;
+            }
+            // Unquoted: not kept, as in the node.
+            Some(n) if n.kind() == "symbol" => i += 1,
+            _ => {}
+        }
+    }
+    let name = name.as_str();
     // Lyrics context: don't create a music part, parse lyrics instead
     if context == "Lyrics" {
         return walk_lyrics_context(state, children, i, name);
