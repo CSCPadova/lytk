@@ -7,6 +7,14 @@ engineering notes are in the [development log](devlog.md).
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-07
+
+LilyPond sources read as LilyPond reads them: `\parallelMusic`,
+`\change Staff`, simultaneous music, rests and their marks. Most of it is
+by Steve Motola ([@mojo5000](https://github.com/mojo5000)), in five pull
+requests ([#25](https://github.com/CSCPadova/lytk/pull/25) to
+[#29](https://github.com/CSCPadova/lytk/pull/29)). Thank you, Steve!
+
 ### Added
 
 - `\parallelMusic #'(a b …) { … }` (or `a,b,…`) is read: its bars, split
@@ -52,7 +60,8 @@ engineering notes are in the [development log](devlog.md).
 - A rest takes its duration multiplier: `r8*3/2` lasts a dotted eighth,
   and a rest with no duration after it lasts as long, as after a note.
   The multiplier was dropped, so every note after the rest came early
-  (Debussy's *Clair de lune* on Mutopia, bars 19–23).
+  (Debussy's *Clair de lune* on Mutopia, bars 19–23). A whole number makes
+  that many rests (`r2.*3` fills three bars of 3/4), as after `s` and `R`.
 - A note or chord standing alone in `<< >>` is read, as a braced one is:
   `<< bes2. { s8 <f' bes>4 … } >>`, `<< { a2 gis } \\ <d e>1 >>`,
   `<< c4 e g >>`. It was dropped, and under `\relative` the music after
@@ -81,12 +90,30 @@ engineering notes are in the [development log](devlog.md).
   the same voice. It was ignored, so every cross-staff note stayed on its
   voice's own staff (Debussy's *Clair de lune* on Mutopia defines `\cu`
   and `\cl` for it). A staff of spacers that a `\change` names is a
-  staff, not folded away, and in MusicXML and MIDI a voice is written
-  with the staff most of its bar is on. The LilyPond writer writes no
-  `\change` yet: a voice whose notes cross staves in a bar is written on
-  the staff it is on most of the piece, where LilyPond plays its
-  dynamics. A name no staff of the group has is reported
-  (`change-staff`), and the music stays where it is.
+  staff, not folded away. The LilyPond writer writes no `\change` yet: in
+  LilyPond and MIDI a bar whose notes cross staves is on the staff its
+  voice is on most of the piece, and a bar tied to the one before is on
+  that bar's staff, so the tie is held. A name no staff of the group has
+  is reported (`change-staff`), and the music stays where it is.
+- `\transpose` takes the music after it, whatever it is: `<< … >>`, a
+  context (`\transpose c d \new ChoirStaff …`), a note, a chord. It
+  looked on for a `{ … }` or a variable, and the music before that was
+  lost, often the whole score (Holst's *Thaxted* and Haydn's *Austria* on
+  Mutopia were empty).
+- A staff or voice named after a comment (`% left hand`, then `\new Staff
+  = "lower" { … }`) keeps its name. It was read as music: what follows
+  became a movement of its own (Gershwin's *Rialto Ripples* on Mutopia),
+  a voice named `C` a note, and `\change Staff` did not find the staff.
+- A bar line where a `\partial` stands is kept: `\time 3/4 c'2. \partial 4
+  d'4 e'2.` is three bars. The first two were one bar of four quarters.
+- A skip past its bar line goes on in the next bar (`s1` in 3/4). It made
+  its bar longer, and in MIDI every other part waited for it (Chopin's
+  op. 6 no. 1, Bach's BWV 1001 on Mutopia). Its multiplier carries forward,
+  as a note's does: in `s8*1/3 e' d'` the notes are as short.
+- A note with an octave check is read where the grammar takes it for an
+  assignment, as after a comment (`%{ Bar 15 %} d=''4`). The note was
+  lost, and the music after it came early (Bach's BWV 582 and 825 on
+  Mutopia).
 
 ## [0.6.5] - 2026-11-27
 
@@ -1128,7 +1155,9 @@ First public release.
   newer.
 - MIT licence.
 
-[Unreleased]: https://github.com/CSCPadova/lytk/compare/v0.6.4...HEAD
+[Unreleased]: https://github.com/CSCPadova/lytk/compare/v0.6.6...HEAD
+[0.6.6]: https://github.com/CSCPadova/lytk/compare/v0.6.5...v0.6.6
+[0.6.5]: https://github.com/CSCPadova/lytk/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/CSCPadova/lytk/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/CSCPadova/lytk/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/CSCPadova/lytk/compare/v0.6.1...v0.6.2

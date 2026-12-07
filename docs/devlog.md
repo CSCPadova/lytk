@@ -3,6 +3,63 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-07 — 0.6.6: reviewing #25 to #29
+
+Steve Motola's five pull requests (the entries below, down to 2026-11-27's
+*A rest's marks*) are merged: #29 was built on the other four. The review
+read 7,892 sources (Mutopia's and LilyPond's regression tests) with 0.6.5
+and with the merge, and where the notes differ compared both with the MIDI
+LilyPond 2.24.4 writes, by onset and pitch. The merge is better by far; what
+was worse, and what reading the code turned up, is fixed on top:
+
+- **`\transpose` of anything but a block.** `consume_transpose` skipped
+  nodes up to the next `{ … }` or word, so a `<< … >>`, a context or a note
+  after the pitches was lost: 41 scores on Mutopia, hymns mostly, some
+  empty. It takes the music as `\relative` does (`walk_body`, else
+  `walk_one`).
+- **A context named after a comment**, left for its own change on
+  2026-12-02 since it emptied *Uxbridge* and *ToGodBeTheGlory*. Those were
+  `\transpose … <<`: with that fixed the name is read in
+  `walk_context_body`, and false movements go (*Rialto Ripples* had four,
+  Chopin's op. 27 no. 2 three).
+- **Ties across staves.** A voice's bar was on one staff and the bar it was
+  tied into on another, so the MIDI and LilyPond writers, and `lift` (hence
+  `transpose`), broke the tie and the note sounded twice. `voice::settled`
+  is the one rule now, in all three: a bar's staff, its voice's home when it
+  crosses, the bar before's when it is tied into. It replaces `voice_homes`,
+  and copies the score only when a voice crosses. The oracle's velocity
+  baseline rises from 9,937 to 9,991 (`pedal-0` 716 → 776, `repeats-0` 1,668
+  → 1,662).
+- **Skips and rests.** `r2.*3` is three rests, as `s` and `R` are (one rest
+  that long overfilled its bar, and in MIDI the other parts waited); a skip's
+  multiplier carries forward; a skip past its bar line is cut there
+  (`split_with`), as nothing is drawn. The last was the most common of all:
+  `s1` in a 3/4 voice, or a skip under a mid-bar `\bar`.
+- **A bar line on a `\partial`** or a `measurePosition` was left out
+  (`grid_lines` stopped short of it), and two bars were joined.
+- **An octave check the grammar takes for an assignment** (`% bar 2`, then
+  `a='8`) lost its note.
+- **`\parallelMusic`**: each voice's walk reads the block's text again, and
+  went on from the duration the last one ended with. **`name = \other`**
+  copies music, and now counts against the reading's bounds.
+
+On the 601 scores whose notes change since 0.6.5 and that LilyPond compiles,
+the mean F1 goes from 0.507 to 0.709; every note is right in 254, from 50;
+442 are better. Of the 56 that are worse, 13 are by more than 0.01, none of
+which either version reads right (most are below 0.15, where matches are
+chance).
+
+Left:
+
+- A note or rest past its bar line stays whole (`c'\breve` in 4/4), so its
+  bar is too long, and in MIDI the other parts wait for it.
+- `\relative c' \repeat …` and `\relative c' \tuplet …` read absolute
+  pitches (4 scores).
+- Unquoted names (`\new Staff = upper`): most of the `change-staff` warnings.
+- `\parallelMusic vA.vB`, and `measurePosition = #-1/4`.
+- `pyo3` 0.22 and `zip` 2.4 have security advisories, in what lytk does not
+  use; clearing them takes new major versions.
+
 ## 2026-12-02 — The LilyPond writer keeps a cross-staff voice home
 
 With `\change Staff` read, `Voice::staff` (the staff most of a voice's bar
