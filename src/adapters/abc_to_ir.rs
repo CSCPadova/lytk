@@ -2030,7 +2030,7 @@ fn parse_note(
     }
     let letter = chars[i];
     let (step, base_octave) = match letter {
-        'C'..='G' | 'A' | 'B' => (step_from_letter(letter), 4),
+        'A'..='G' => (step_from_letter(letter), 4),
         'a'..='g' => (step_from_letter(letter.to_ascii_uppercase()), 5),
         _ => return (None, i + 1),
     };

@@ -32,10 +32,10 @@ def test_js_similarity_end_to_end():
 
 
 def test_aggregate_filters_non_finite_and_unions_keys():
-    rows = [
-        {"a": 1.0, "b": float("nan")},
-        {"a": 3.0, "b": 2.0, "c": 5.0},
-    ]
+    rows = {
+        "f1": {"a": 1.0, "b": float("nan")},
+        "f2": {"a": 3.0, "b": 2.0, "c": 5.0},
+    }
     agg = metrics.aggregate_descriptor_stats(rows)
     assert set(agg) == {"a", "b", "c"}
     assert agg["a"]["mean"] == pytest.approx(2.0) and agg["a"]["n"] == 2
@@ -52,7 +52,7 @@ def test_fmd_1d_embeddings_and_empty_lilybert():
     rng = np.random.default_rng(1)
     x = rng.standard_normal((10, 1))
     assert metrics.frechet_music_distance(x, x) == pytest.approx(0.0, abs=1e-6)
-    assert metrics.lilybert_embed([], "unused-model-id").shape == (0, 0)
+    assert metrics.lilybert_embed([], checkpoint="unused-model-id").shape == (0, 0)
 
 
 def test_fmd_identical_sets_zero():
