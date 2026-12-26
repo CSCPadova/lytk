@@ -341,14 +341,19 @@ pub(super) fn apply_chord_attachments(
     if chord.notes.is_empty() {
         return;
     }
-    // \arpeggio and \glissando were already handled above for the chord; apply
-    // every other attachment to the first note exactly as for a plain note
-    // (a chord and its notes share one duration, so beam levels match).
-    let rest: Vec<String> = attachments
-        .iter()
-        .filter(|a| a.as_str() != "\\arpeggio" && a.as_str() != "\\glissando")
-        .cloned()
-        .collect();
+    // \arpeggio and \glissando were already handled above for the chord; also
+    // drop any `^`/`_` placement token that preceded them so it doesn't leak
+    // onto the following attachment.
+    let mut rest: Vec<String> = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        if matches!(att.as_str(), "\\arpeggio" | "\\glissando") {
+            if matches!(rest.last().map(String::as_str), Some("^" | "_")) {
+                rest.pop();
+            }
+            continue;
+        }
+        rest.push(att.clone());
+    }
     apply_note_attachments(_state, &mut chord.notes[0], &rest);
     // `<d fis>8~` ties every note of the chord, not just the first.
     if attachments.iter().any(|a| a == "~") {
@@ -468,7 +473,7 @@ fn attach_dynamic_sign_to_note(note: &mut crate::ir::note::Note, sign: String) {
     }
 }
 
-/// Attach a fermata to the most recent note or rest.
+/// Attach a fermata to the most recent note, chord, or rest.
 pub(super) fn attach_fermata(state: &mut WalkState) {
     match state.current_voice.last_mut() {
         Some(VoiceElement::Note(note)) => {
@@ -476,6 +481,14 @@ pub(super) fn attach_fermata(state: &mut WalkState) {
                 shape: FermataShape::Normal,
                 inverted: false,
             });
+        }
+        Some(VoiceElement::Chord(chord)) => {
+            if let Some(note) = chord.notes.first_mut() {
+                note.fermata = Some(Fermata {
+                    shape: FermataShape::Normal,
+                    inverted: false,
+                });
+            }
         }
         Some(VoiceElement::Rest(rest)) => {
             rest.fermata = Some(Fermata {
@@ -487,9 +500,14 @@ pub(super) fn attach_fermata(state: &mut WalkState) {
     }
 }
 
-/// Attach an articulation to the most recent note.
+/// Attach an articulation to the most recent note or chord.
 pub(super) fn attach_articulation(state: &mut WalkState, name: ArticulationType) {
-    if let Some(VoiceElement::Note(note)) = state.current_voice.last_mut() {
+    let target = match state.current_voice.last_mut() {
+        Some(VoiceElement::Note(note)) => Some(note.as_mut()),
+        Some(VoiceElement::Chord(chord)) => chord.notes.first_mut(),
+        _ => None,
+    };
+    if let Some(note) = target {
         note.articulations.push(Articulation {
             name,
             placement: Placement::Unspecified,
@@ -497,9 +515,14 @@ pub(super) fn attach_articulation(state: &mut WalkState, name: ArticulationType)
     }
 }
 
-/// Attach an ornament to the most recent note.
+/// Attach an ornament to the most recent note or chord.
 pub(super) fn attach_ornament(state: &mut WalkState, name: OrnamentType) {
-    if let Some(VoiceElement::Note(note)) = state.current_voice.last_mut() {
+    let target = match state.current_voice.last_mut() {
+        Some(VoiceElement::Note(note)) => Some(note.as_mut()),
+        Some(VoiceElement::Chord(chord)) => chord.notes.first_mut(),
+        _ => None,
+    };
+    if let Some(note) = target {
         note.ornaments.push(crate::ir::articulation::Ornament {
             name,
             placement: Placement::Unspecified,

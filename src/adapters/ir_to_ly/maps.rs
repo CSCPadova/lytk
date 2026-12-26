@@ -173,6 +173,8 @@ pub(super) fn duration_to_ly(dur: &Duration) -> String {
         "\\breve".to_string()
     } else if dur.base == Ratio::new(4, 1) {
         "\\longa".to_string()
+    } else if dur.base == Ratio::new(8, 1) {
+        "\\maxima".to_string()
     } else if let Some(log) = dur.lilypond_log() {
         (1i64 << log).to_string()
     } else {
@@ -212,10 +214,11 @@ pub(super) fn length_to_ly(dur: &Duration) -> String {
 }
 
 /// Tremolo suffix -> `:N` for single-note tremolo (e.g. `:32`), empty if no tremolo.
-/// N = base_dur_denom x 2^marks.
+/// Whole/half/quarter notes carry 0 stem beams, so their subdivision denominator
+/// starts from 4 (`4 << marks`); beamed notes (8th, 16th, ...) add `marks` beams.
 pub(super) fn tremolo_suffix(note: &Note) -> String {
     if note.tremolo_marks > 0 && !note.two_note_tremolo {
-        let base_denom = *note.duration.base.denom() as u32;
+        let base_denom = (*note.duration.base.denom() as u32).max(4);
         let marks = note.tremolo_marks.min(crate::ir::note::MAX_TREMOLO_MARKS);
         let n = u64::from(base_denom) << marks;
         format!(":{n}")
@@ -269,13 +272,12 @@ pub(super) fn pitch_to_ly(
 /// that inferred octave.
 pub(super) fn relative_octave(prev: &Pitch, curr: &Pitch) -> i32 {
     let prev_abs = prev.octave * 7 + prev.step.index();
-    let curr_base = curr.octave * 7 + curr.step.index();
 
-    // Find the octave that LilyPond would infer (closest within a fourth)
-    let mut best_octave = curr.octave;
-    let mut best_diff = (curr_base - prev_abs).abs();
+    // Find the octave LilyPond infers (closest diatonic distance to `prev`).
+    let mut best_octave = prev.octave;
+    let mut best_diff = i32::MAX;
 
-    for oct_try in [curr.octave - 1, curr.octave + 1] {
+    for oct_try in [prev.octave - 1, prev.octave, prev.octave + 1] {
         let try_abs = oct_try * 7 + curr.step.index();
         let diff = (try_abs - prev_abs).abs();
         if diff < best_diff {

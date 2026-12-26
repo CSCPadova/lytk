@@ -6,80 +6,138 @@
 //! # Idempotency
 //! Retrograde is self-inverse: `R(R(x)) == x`.
 
-use crate::ir::annotation::Annotation;
 use crate::ir::articulation::{BeamValue, StartStop, SyllabicType};
-use crate::ir::duration::{Duration, Frac};
-use crate::ir::music::{Music, MusicDocument};
+use crate::ir::direction::{OctaveShiftType, PedalType};
+use crate::ir::duration::Frac;
 use crate::ir::note::VoiceElement;
 use crate::ir::score::Score;
 
-use super::{MusicTransform, Transform};
+/// Functional API: reverse all voice elements and measure order.
+pub fn retrograde(score: &Score) -> Score {
+    let mut result = score.clone();
+    // A note's marks travel with it.
+    crate::ir::marks::sink(&mut result);
 
-/// Reverse the order of voice elements within every voice.
-///
-/// Voice elements are reversed, producing a time-reversed version.
-pub struct Retrograde;
+    for part in result.parts_mut() {
+        let forces = in_force(&part.measures);
+        let mut contents: Vec<_> = part
+            .measures
+            .iter_mut()
+            .map(|m| {
+                (
+                    std::mem::take(&mut m.voices),
+                    std::mem::take(&mut m.directions),
+                    std::mem::take(&mut m.harmonies),
+                    std::mem::take(&mut m.figured_bass),
+                    m.implicit,
+                    m.senza_misura,
+                    m.multi_measure_rest,
+                    m.measure_repeat,
+                )
+            })
+            .collect();
+        contents.reverse();
+        for (
+            measure,
+            (
+                voices,
+                directions,
+                harmonies,
+                figured_bass,
+                implicit,
+                senza_misura,
+                multi_measure_rest,
+                measure_repeat,
+            ),
+        ) in part.measures.iter_mut().zip(contents)
+        {
+            measure.voices = voices;
+            measure.directions = directions;
+            measure.harmonies = harmonies;
+            measure.figured_bass = figured_bass;
+            measure.implicit = implicit;
+            measure.senza_misura = senza_misura;
+            measure.multi_measure_rest = multi_measure_rest;
+            measure.measure_repeat = measure_repeat;
+        }
 
-impl Retrograde {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for Retrograde {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Transform for Retrograde {
-    fn apply(&self, score: &Score) -> Score {
-        let mut result = score.clone();
-        // A note's marks travel with it.
-        crate::ir::marks::sink(&mut result);
-
-        for part in result.parts_mut() {
-            // The key, meter, transposition and clefs in force in each bar
-            // (clefs at its start and at its end): they go with its music.
-            let forces = in_force(&part.measures);
-            // Musical content travels backwards. Barlines, numbering and
-            // divisions stay on their measure shells.
-            let mut contents: Vec<_> = part
-                .measures
-                .iter_mut()
-                .map(|m| {
-                    (
-                        std::mem::take(&mut m.voices),
-                        std::mem::take(&mut m.directions),
-                        std::mem::take(&mut m.harmonies),
-                        std::mem::take(&mut m.figured_bass),
-                    )
-                })
-                .collect();
-            contents.reverse();
-            for (measure, (voices, directions, harmonies, figured_bass)) in
-                part.measures.iter_mut().zip(contents)
-            {
-                measure.voices = voices;
-                measure.directions = directions;
-                measure.harmonies = harmonies;
-                measure.figured_bass = figured_bass;
-            }
-
-            for measure in &mut part.measures {
-                for voice in &mut measure.voices {
-                    voice.elements.reverse();
-                    reanchor_graces(&mut voice.elements);
-                    for elem in &mut voice.elements {
-                        swap_pairings(elem);
-                    }
+        for measure in &mut part.measures {
+            let zero = Frac::from_integer(0);
+            let len = measure.content_length();
+            for d in &mut measure.directions {
+                if d.clef.is_none() && d.offset > zero {
+                    d.offset = (len - d.offset).max(zero);
+                }
+                if let Some(p) = &mut d.pedal {
+                    p.pedal_type = match p.pedal_type {
+                        PedalType::Start => PedalType::Stop,
+                        PedalType::Stop => PedalType::Start,
+                        other => other,
+                    };
+                }
+                if let Some(o) = &mut d.octave_shift {
+                    o.shift_type = match o.shift_type {
+                        OctaveShiftType::Up | OctaveShiftType::Down => OctaveShiftType::Stop,
+                        other => other,
+                    };
                 }
             }
-            reattribute(&mut part.measures, forces);
+            for h in &mut measure.harmonies {
+                if h.offset > zero {
+                    h.offset = (len - h.offset).max(zero);
+                }
+            }
+            for fb in &mut measure.figured_bass {
+                if fb.offset > zero {
+                    fb.offset = (len - fb.offset).max(zero);
+                }
+            }
+            for voice in &mut measure.voices {
+                voice.elements.reverse();
+                reanchor_graces(&mut voice.elements);
+                for elem in &mut voice.elements {
+                    swap_pairings(elem);
+                }
+            }
         }
-        crate::ir::marks::hoist(&mut result);
-        result
+        reattribute(&mut part.measures, forces);
+        // Update pickup status: if the new first bar is shorter than its meter
+        // (and there are multiple bars), it becomes the pickup; the old pickup
+        // (now last) is no longer implicit.
+        if part.measures.len() > 1 {
+            if let Some(meter) = part.measures[0]
+                .attributes
+                .as_ref()
+                .and_then(|a| a.time.as_ref())
+                .map(|t| t.beats_fraction())
+            {
+                let first_len = part.measures[0].content_length();
+                part.measures[0].implicit = first_len > Frac::from_integer(0)
+                    && first_len < meter
+                    && !part.measures[0].senza_misura;
+                if let Some(last) = part.measures.last_mut() {
+                    last.implicit = false;
+                }
+            }
+        }
     }
+    // Keep score.metadata.partial_duration in sync with the new first bar.
+    let new_partial = result.parts().first().and_then(|part| {
+        if part.measures.len() <= 1 {
+            return None;
+        }
+        let m0 = &part.measures[0];
+        if !m0.implicit || m0.senza_misura {
+            return None;
+        }
+        let len = m0.content_length();
+        (len > Frac::from_integer(0)).then(|| crate::ir::duration::Duration::new(len))
+    });
+    if result.metadata.partial_duration.is_some() || new_partial.is_some() {
+        result.metadata.partial_duration = new_partial;
+    }
+    crate::ir::marks::hoist(&mut result);
+    result
 }
 
 /// What is in force in a bar: key, meter, transposition, and each staff's
@@ -184,7 +242,7 @@ fn reattribute(measures: &mut [crate::ir::measure::Measure], forces: Vec<Force>)
 /// (in original order). Graces at the very start (a trailing grace forward,
 /// e.g. `\afterGrace`) are left alone.
 fn reanchor_graces(elements: &mut Vec<VoiceElement>) {
-    let is_grace = |e: &VoiceElement| matches!(e, VoiceElement::Note(n) if n.is_grace);
+    let is_grace = |e: &VoiceElement| e.is_grace();
     let old = std::mem::take(elements);
     let mut out: Vec<VoiceElement> = Vec::with_capacity(old.len());
     let mut iter = old.into_iter().peekable();
@@ -234,6 +292,15 @@ fn swap_pairings(elem: &mut VoiceElement) {
         if let Some(t) = &mut n.tuplet {
             flip(&mut t.tuplet_type);
         }
+        if let Some(g) = &mut n.glissando {
+            flip(g);
+        }
+        if let Some(s) = &mut n.slide {
+            flip(s);
+        }
+        if n.two_note_tremolo {
+            n.tremolo_start = !n.tremolo_start;
+        }
         // A word's last syllable now begins it.
         for l in &mut n.lyrics {
             l.syllabic = match l.syllabic {
@@ -254,191 +321,6 @@ fn swap_pairings(elem: &mut VoiceElement) {
     }
 }
 
-impl MusicTransform for Retrograde {
-    fn apply_music(&self, doc: &MusicDocument) -> MusicDocument {
-        let mut result = doc.clone();
-        retrograde_music_node(&mut result.music);
-        // The old last bar opens the reversed music: its pickup is what the
-        // last bar lacked of a whole one.
-        if let Some(p) = &doc.metadata.partial_duration {
-            let bar = first_meter(&doc.music).map_or(Frac::from_integer(1), |t| t.beats_fraction());
-            let tail = (doc.music.written_length() - p.actual_duration()) % bar;
-            result.metadata.partial_duration =
-                (tail > Frac::from_integer(0)).then(|| Duration::new(tail));
-        }
-        result
-    }
-}
-
-/// True for events that position the music (key, meter, clef, tempo) rather
-/// than being music — a leading run of these stays at the front.
-fn is_attribute_event(m: &Music) -> bool {
-    matches!(
-        m,
-        Music::KeySignature(_) | Music::TimeSignature(_) | Music::Clef(_) | Music::Tempo(_)
-    )
-}
-
-/// Swap paired annotations (ties, slurs, beams, a word's syllables) on a
-/// reversed note/chord.
-fn swap_annotations(annotations: &mut [Annotation]) {
-    for a in annotations {
-        *a = match std::mem::replace(a, Annotation::TieStart) {
-            Annotation::TieStart => Annotation::TieStop,
-            Annotation::TieStop => Annotation::TieStart,
-            Annotation::SlurStart { number, .. } => Annotation::SlurStop { number },
-            Annotation::SlurStop { number } => Annotation::SlurStart {
-                number,
-                placement: Default::default(),
-            },
-            Annotation::BeamStart => Annotation::BeamStop,
-            Annotation::BeamStop => Annotation::BeamStart,
-            Annotation::Lyric(mut l) => {
-                l.syllabic = match l.syllabic {
-                    SyllabicType::Begin => SyllabicType::End,
-                    SyllabicType::End => SyllabicType::Begin,
-                    other => other,
-                };
-                Annotation::Lyric(l)
-            }
-            other => other,
-        };
-    }
-}
-
-/// After reversal a `Music::Grace` node trails its principal; move each grace
-/// run back in front of the element it ornaments (in original order).
-fn reanchor_grace_nodes(children: &mut Vec<Music>) {
-    let is_grace = |m: &Music| matches!(m, Music::Grace { .. });
-    let old = std::mem::take(children);
-    let mut out: Vec<Music> = Vec::with_capacity(old.len());
-    let mut iter = old.into_iter().peekable();
-    while let Some(e) = iter.next() {
-        if is_grace(&e) {
-            out.push(e);
-            continue;
-        }
-        let mut run: Vec<Music> = Vec::new();
-        while iter.peek().is_some_and(is_grace) {
-            run.push(iter.next().unwrap());
-        }
-        if run.is_empty() {
-            out.push(e);
-        } else {
-            run.reverse();
-            out.extend(run);
-            out.push(e);
-        }
-    }
-    *children = out;
-}
-
-/// After reversal a `Music::Partial` trails the bar it sizes; move each one
-/// back over that bar's music to its start.
-fn reanchor_partials(children: &mut [Music]) {
-    for i in 0..children.len() {
-        if let Music::Partial(d) = &children[i] {
-            let want = d.actual_duration();
-            let (mut j, mut got) = (i, Frac::from_integer(0));
-            while j > 0
-                && got < want
-                && !matches!(children[j - 1], Music::Barline(_) | Music::Partial(_))
-            {
-                got += children[j - 1].written_length();
-                children.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-    }
-}
-
-/// The first time signature in the music.
-fn first_meter(m: &Music) -> Option<&crate::ir::measure::TimeSignature> {
-    match m {
-        Music::TimeSignature(t) => Some(t),
-        Music::Sequential(items) | Music::Simultaneous(items) => items.iter().find_map(first_meter),
-        Music::Context { content, .. }
-        | Music::Variable { content, .. }
-        | Music::Tuplet { content, .. } => first_meter(content),
-        _ => None,
-    }
-}
-
-/// Recursively reverse Sequential children in a Music tree.
-fn retrograde_music_node(music: &mut Music) {
-    match music {
-        Music::Sequential(children) => {
-            // A leading attribute run (\key \time \clef \tempo) stays put —
-            // reversing it would migrate the declarations to the end.
-            let split = children
-                .iter()
-                .position(|c| !is_attribute_event(c))
-                .unwrap_or(children.len());
-            let mut tail: Vec<Music> = children.split_off(split);
-            // So does the closing bar line (`|]`).
-            let closing = tail.len()
-                - tail
-                    .iter()
-                    .rev()
-                    .take_while(|c| matches!(c, Music::Barline(_)))
-                    .count();
-            let end = tail.split_off(closing);
-            tail.reverse();
-            reanchor_grace_nodes(&mut tail);
-            reanchor_partials(&mut tail);
-            children.extend(tail);
-            children.extend(end);
-            for child in children {
-                retrograde_music_node(child);
-            }
-        }
-        Music::Note { annotations, .. } => {
-            swap_annotations(annotations);
-        }
-        Music::Chord {
-            annotations,
-            pitches,
-            ..
-        } => {
-            swap_annotations(annotations);
-            for (_, per_note) in pitches.iter_mut() {
-                swap_annotations(per_note);
-            }
-        }
-        Music::Simultaneous(children) => {
-            // Don't reverse simultaneous — each voice gets retrograded independently
-            for child in children {
-                retrograde_music_node(child);
-            }
-        }
-        Music::Context { content, .. }
-        | Music::Grace { content, .. }
-        | Music::Tuplet { content, .. }
-        | Music::Variable { content, .. } => {
-            retrograde_music_node(content);
-        }
-        Music::Repeat {
-            body, alternatives, ..
-        } => {
-            retrograde_music_node(body);
-            for alt in alternatives {
-                retrograde_music_node(alt);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Functional API: reverse all voice elements and measure order.
-pub fn retrograde(score: &Score) -> Score {
-    Retrograde::new().apply(score)
-}
-
-/// Functional API: reverse Sequential children in a Music tree.
-pub fn retrograde_music(doc: &MusicDocument) -> MusicDocument {
-    Retrograde::new().apply_music(doc)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -449,7 +331,7 @@ mod tests {
         let score = LyToIrAdapter::new()
             .convert_str(r"{ \key g \major g'1 | \key f \major f'2 \clef bass f2 }")
             .unwrap();
-        let r = Retrograde::new().apply(&score);
+        let r = retrograde(&score);
         let m = &r.parts()[0].measures;
         let attrs = |i: usize| m[i].attributes.clone().unwrap_or_default();
         // Bar 1 holds the F-major bar, which ended in the bass clef; its
@@ -554,63 +436,6 @@ mod tests {
         let score = Score::new();
         let result = retrograde(&score);
         assert_eq!(result, score);
-    }
-
-    #[test]
-    fn retrograde_music_basic() {
-        use crate::ir::music::{Music, MusicDocument};
-
-        let doc = MusicDocument::new(Music::Sequential(vec![
-            Music::Note {
-                pitch: Pitch::new(PitchStep::C, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::D, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::E, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-        ]));
-        let result = super::retrograde_music(&doc);
-        match &result.music {
-            Music::Sequential(children) => {
-                let steps: Vec<_> = children
-                    .iter()
-                    .filter_map(|c| match c {
-                        Music::Note { pitch, .. } => Some(pitch.step),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(steps, vec![PitchStep::E, PitchStep::D, PitchStep::C]);
-            }
-            _ => panic!("expected Sequential"),
-        }
-    }
-
-    #[test]
-    fn retrograde_music_self_inverse() {
-        use crate::ir::music::{Music, MusicDocument};
-
-        let doc = MusicDocument::new(Music::Sequential(vec![
-            Music::Note {
-                pitch: Pitch::new(PitchStep::C, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::E, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-        ]));
-        let doubled = super::retrograde_music(&super::retrograde_music(&doc));
-        assert_eq!(doc, doubled);
     }
 }
 
@@ -774,96 +599,5 @@ mod structure_tests {
         let m2 = measure_of(2, vec![g, tied, note(PitchStep::F)]);
         let score = score_of(vec![m1, m2]);
         assert_eq!(retrograde(&retrograde(&score)), score);
-    }
-
-    #[test]
-    fn music_layer_keeps_leading_attributes() {
-        use crate::ir::music::{Music, MusicDocument};
-        let doc = MusicDocument::new(Music::Sequential(vec![
-            Music::KeySignature(KeySignature {
-                fifths: 1,
-                mode: KeyMode::Major,
-            }),
-            Music::TimeSignature(TimeSignature::default()),
-            Music::Note {
-                pitch: Pitch::new(PitchStep::C, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::D, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-        ]));
-        let result = retrograde_music(&doc);
-        match &result.music {
-            Music::Sequential(children) => {
-                assert!(
-                    matches!(children[0], Music::KeySignature(_)),
-                    "key must not migrate to the end"
-                );
-                assert!(matches!(children[1], Music::TimeSignature(_)));
-                match (&children[2], &children[3]) {
-                    (Music::Note { pitch: p1, .. }, Music::Note { pitch: p2, .. }) => {
-                        assert_eq!((p1.step, p2.step), (PitchStep::D, PitchStep::C));
-                    }
-                    other => panic!("expected two notes, got {other:?}"),
-                }
-            }
-            other => panic!("expected Sequential, got {other:?}"),
-        }
-        assert_eq!(retrograde_music(&retrograde_music(&doc)), doc);
-    }
-
-    #[test]
-    fn music_layer_grace_and_tie_annotations() {
-        use crate::ir::annotation::Annotation;
-        use crate::ir::music::{Music, MusicDocument};
-        let doc = MusicDocument::new(Music::Sequential(vec![
-            Music::Grace {
-                content: Box::new(Music::Note {
-                    pitch: Pitch::new(PitchStep::B, 4),
-                    duration: Duration::quarter(),
-                    annotations: vec![],
-                }),
-                slash: true,
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::C, 4),
-                duration: Duration::quarter(),
-                annotations: vec![Annotation::TieStart],
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::C, 4),
-                duration: Duration::quarter(),
-                annotations: vec![Annotation::TieStop],
-            },
-        ]));
-        let result = retrograde_music(&doc);
-        match &result.music {
-            Music::Sequential(children) => {
-                assert!(
-                    matches!(children[1], Music::Grace { .. }),
-                    "grace must precede its principal, got {children:?}"
-                );
-                match (&children[0], &children[2]) {
-                    (
-                        Music::Note {
-                            annotations: a1, ..
-                        },
-                        Music::Note {
-                            annotations: a2, ..
-                        },
-                    ) => {
-                        assert!(matches!(a1[0], Annotation::TieStart), "chain opens first");
-                        assert!(matches!(a2[0], Annotation::TieStop));
-                    }
-                    other => panic!("expected notes, got {other:?}"),
-                }
-            }
-            other => panic!("expected Sequential, got {other:?}"),
-        }
-        assert_eq!(retrograde_music(&retrograde_music(&doc)), doc);
     }
 }

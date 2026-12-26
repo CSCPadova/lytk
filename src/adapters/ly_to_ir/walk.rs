@@ -380,6 +380,46 @@ fn walk_top<'a>(state: &mut WalkState<'a>, parent: Node<'a>) {
                                     state.definitions.insert(var_name, def);
                                     i = j + 1;
                                     continue;
+                                } else if next.kind() == "parallel_music" {
+                                    // `name = << ... >>` (possibly after `\relative`)
+                                    let node = *next;
+                                    let has_named = block_contains_named_context(state, node);
+                                    let depth = u32::from(is_relative);
+                                    let (def, ()) =
+                                        capture_variable(state, has_named, None, |state| {
+                                            enter_assignment(state, relative);
+                                            state.relative_depth += depth;
+                                            walk_parallel_music(state, node);
+                                            state.relative_depth -= depth;
+                                        });
+                                    state.definitions.insert(var_name, def);
+                                    i = j + 1;
+                                    continue;
+                                } else if next.kind() == "escaped_word"
+                                    && matches!(state.text(*next), "\\transpose" | "\\repeat")
+                                {
+                                    // `name = \transpose c d { ... }` or `name = \repeat ...`
+                                    let kw = state.text(*next).to_string();
+                                    let depth = u32::from(is_relative);
+                                    let (def, end) =
+                                        capture_variable(state, false, None, |state| {
+                                            enter_assignment(state, relative);
+                                            state.relative_depth += depth;
+                                            let end = if kw == "\\transpose" {
+                                                consume_transpose(state, &children, j + 1)
+                                            } else {
+                                                super::modifiers::consume_repeat(
+                                                    state,
+                                                    &children,
+                                                    j + 1,
+                                                )
+                                            };
+                                            state.relative_depth -= depth;
+                                            end
+                                        });
+                                    state.definitions.insert(var_name, def);
+                                    i = end;
+                                    continue;
                                 } else if next.kind() == "named_context" {
                                     // Variable is `name = \new Staff { ... }`
                                     let node = *next;
@@ -481,9 +521,31 @@ fn finish_movement(state: &mut WalkState, anchor: Node) {
     state.pending_lyrics.clear();
     state.pending_harmonies.clear();
     state.voice_tags.clear();
+    state.voice_staff.clear();
+    state.staff_changes.clear();
     state.null_voices.clear();
+    state.last_tag = 0;
     let zero = Frac::from_integer(0);
     (state.pos, state.voice_start, state.origin) = (zero, zero, zero);
+    state.last_duration = crate::ir::duration::Duration::quarter();
+    state.last_element_onset = zero;
+    state.last_chord_pitches.clear();
+    state.in_relative = false;
+    state.relative_ref = None;
+    state.prev_pitch = None;
+    state.relative_depth = 0;
+    state.fixed_octaves = 0;
+    state.stem_direction = None;
+    state.once_stem = None;
+    state.slur_placement = Default::default();
+    state.mark_count = 0;
+    state.grace_slur_to_main = false;
+    state.in_beam_group = false;
+    state.tuplet_stack.clear();
+    state.auto_beam_off = false;
+    state.melisma_active = false;
+    state.transpose_stack.clear();
+    state.current_voice_number = 1;
     state.metadata.partial_duration = None;
 }
 
@@ -1126,6 +1188,9 @@ pub(super) fn extract_named_context<'a>(state: &WalkState<'a>, node: Node<'a>) -
             "string" if found_eq => {
                 name = extract_string_value(state, *child);
             }
+            "symbol" if found_eq => {
+                name = state.text(*child).to_string();
+            }
             _ => {}
         }
     }
@@ -1152,8 +1217,10 @@ pub(super) fn walk_context_body(
                 name = extract_string_value(state, *n);
                 i += 1;
             }
-            // Unquoted: not kept, as in the node.
-            Some(n) if n.kind() == "symbol" => i += 1,
+            Some(n) if n.kind() == "symbol" => {
+                name = state.text(*n).to_string();
+                i += 1;
+            }
             _ => {}
         }
     }
@@ -1307,7 +1374,7 @@ pub(super) fn walk_context_body(
         state.flush_voice();
         let parts_before = state.parts.len();
 
-        // Consume the body block (parallel music or expression_block)
+        // Consume the body block (parallel music, expression_block, or variable)
         if let Some(node) = children.get(i) {
             match node.kind() {
                 "parallel_music" => {
@@ -1317,6 +1384,9 @@ pub(super) fn walk_context_body(
                 "expression_block" => {
                     walk_score_block(state, *node);
                     i += 1;
+                }
+                "escaped_word" => {
+                    i = walk_body(state, children, i);
                 }
                 _ => {}
             }
@@ -1340,10 +1410,9 @@ pub(super) fn walk_context_body(
 
     // `\context Staff` inside that staff continues it; `\new Staff` starts one.
     let reenter = state.context_reentry.take()
-        && state
-            .parts
-            .last()
-            .is_some_and(|pb| pb.context == context && (name.is_empty() || pb.part.name == name));
+        && state.parts.last().is_some_and(|pb| {
+            pb.context == context && (name.is_empty() || pb.id == name || pb.part.name == name)
+        });
     if !reenter {
         state.new_part(context, name);
         if context == "DrumStaff" {
@@ -1436,13 +1505,19 @@ fn walk_lyrics_context(
                     i += 1 + usize::from(voice.is_some());
                 }
                 var => {
-                    let tokens = state.lyric_definitions.get(var.trim_start_matches('\\'));
-                    if let (Some(voice), Some(tokens)) = (voice, tokens) {
-                        let tokens = tokens.clone();
-                        state.pending_lyrics.push(LyricJob {
-                            target: LyricTarget::Voice(voice),
-                            tokens,
-                        });
+                    if let Some(tokens) = state
+                        .lyric_definitions
+                        .get(var.trim_start_matches('\\'))
+                        .cloned()
+                    {
+                        let target = match voice {
+                            Some(v) => LyricTarget::Voice(v),
+                            None => LyricTarget::Timed {
+                                tag: state.last_tag,
+                                start: state.pos,
+                            },
+                        };
+                        state.pending_lyrics.push(LyricJob { target, tokens });
                     }
                     return i + 1;
                 }
@@ -1616,12 +1691,27 @@ pub(super) fn walk_body(state: &mut WalkState, children: &[Node], i: usize) -> u
                 }
                 "\\fixed" => {
                     let mut j = i + 1;
-                    while children.get(j).is_some_and(|n| {
-                        n.kind() == "symbol" || matches!(state.text(*n), "'" | ",")
-                    }) {
-                        j += 1;
+                    let mut marks = 0i32;
+                    while let Some(n) = children.get(j) {
+                        if n.kind() == "symbol" {
+                            j += 1;
+                        } else if n.kind() == "punctuation" && state.text(*n) == "'" {
+                            marks += 1;
+                            j += 1;
+                        } else if n.kind() == "punctuation" && state.text(*n) == "," {
+                            marks -= 1;
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    walk_body(state, children, j)
+                    let saved = (state.in_relative, state.relative_depth, state.fixed_octaves);
+                    state.in_relative = false;
+                    state.relative_depth = 0;
+                    state.fixed_octaves = marks;
+                    let end = walk_body(state, children, j);
+                    (state.in_relative, state.relative_depth, state.fixed_octaves) = saved;
+                    end
                 }
                 _ if state.resolve_variable(text.trim_start_matches('\\')) => i + 1,
                 _ => i,

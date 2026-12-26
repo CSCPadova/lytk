@@ -106,13 +106,8 @@ pub(super) fn emit_figured_bass_variable(part: &Part, lines: &mut Vec<String>) {
     }
     let var = format!("{}Figures", part_var_name(part));
     lines.push(format!("{var} = \\figuremode {{"));
-    let spacer = |len: Frac| format!("s{}", duration_to_ly(&Duration::new(len)));
-    // The bar's length, from its meter (4/4 until one is given).
-    let mut bar = Frac::from_integer(1);
-    for measure in &part.measures {
-        if let Some(ts) = measure.attributes.as_ref().and_then(|a| a.time.as_ref()) {
-            bar = Frac::new(ts.numerator().max(1), ts.denominator());
-        }
+    let spacer = |len: Frac| format!("s{}", length_to_ly(&Duration::new(len)));
+    for (measure, bar) in part.measures.iter().zip(bar_lengths(part)) {
         let mut figs: Vec<&crate::ir::harmony::FiguredBass> = measure.figured_bass.iter().collect();
         figs.sort_by_key(|f| f.offset);
         let mut tokens: Vec<String> = Vec::new();
@@ -156,7 +151,8 @@ pub(super) fn emit_part_variable(
             .flat_map(|v| &v.elements)
             .find_map(|e| match e {
                 VoiceElement::Note(n) => Some(n.pitch),
-                _ => None,
+                VoiceElement::Chord(c) => c.notes.first().map(|n| n.pitch),
+                VoiceElement::Rest(_) => None,
             })
     } else {
         None

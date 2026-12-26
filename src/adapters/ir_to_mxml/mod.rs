@@ -187,10 +187,3 @@ fn escape_xml(out: &mut String, text: &str, attribute: bool) {
         }
     }
 }
-
-impl super::FromMusicAdapter for IrToMxmlAdapter {
-    fn convert_music(&self, doc: &crate::ir::music::MusicDocument) -> Result<String> {
-        let score = crate::ir::lower::lower_to_score(doc);
-        self.convert(&score)
-    }
-}

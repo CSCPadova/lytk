@@ -637,8 +637,8 @@ impl<'src> WalkState<'src> {
 
         // Mark notes inside a \melisma ... \melismaEnd block
         if self.melisma_active {
-            if let VoiceElement::Note(n) = &mut elem {
-                n.in_melisma = true
+            for n in elem.notes_mut() {
+                n.in_melisma = true;
             }
         }
 
@@ -929,15 +929,14 @@ impl<'src> WalkState<'src> {
                 return true;
             };
             self.ensure_build();
-            let semitones = self.transpose_semitones();
+            let delta = self.transpose_delta();
             let Some(VarDef::Music { tl, .. }) = self.definitions.get(name) else {
                 unreachable!()
             };
             let (tag, staff) = (self.voice_tag, self.staff_change());
-            // Its music written before any `\change Staff` in it is on the
-            // staff the voice using it is on: only that music, so it is
-            // copied first (an element left at `CAPTURE_STAFF` is on its
-            // voice's own staff, which a voice not moved is on anyway).
+            // Rewrite variable-local tags (CAPTURE_VOICE / CAPTURE_STAFF) and
+            // active `\transpose` on the spliced slice *before* merging into
+            // `part.tl`, keeping variable resolution O(|var|) rather than O(|score|).
             let restaff = staff != 0
                 && staff != CAPTURE_STAFF
                 && tl
@@ -945,32 +944,35 @@ impl<'src> WalkState<'src> {
                     .values()
                     .flatten()
                     .any(|(_, e)| e.staff_change() == CAPTURE_STAFF);
+            let retag = tag != CAPTURE_VOICE
+                && tl
+                    .lanes
+                    .values()
+                    .flatten()
+                    .any(|(_, e)| e.notes().iter().any(|n| n.lyric_voice == CAPTURE_VOICE));
             let part = self.parts.last_mut().expect("ensure_build made a part");
-            if semitones == 0 && !restaff {
+            if delta == (0, 0) && !restaff && !retag {
                 part.tl.splice(tl, at, main_lane, lane);
             } else {
                 let mut tl = tl.clone();
-                // `\transpose c' c \m`: the music was read at its definition,
-                // outside this `\transpose`, so it is transposed here.
-                if semitones != 0 {
-                    transpose_notes(&mut tl, semitones);
+                if delta != (0, 0) {
+                    transpose_timeline(&mut tl, delta);
                 }
-                if restaff {
+                if restaff || retag {
                     for (_, e) in tl.lanes.values_mut().flatten() {
-                        if e.staff_change() == CAPTURE_STAFF {
+                        if restaff && e.staff_change() == CAPTURE_STAFF {
                             e.set_staff_change(staff);
+                        }
+                        if retag {
+                            for n in e.notes_mut() {
+                                if n.lyric_voice == CAPTURE_VOICE {
+                                    n.lyric_voice = tag;
+                                }
+                            }
                         }
                     }
                 }
                 part.tl.splice(&tl, at, main_lane, lane);
-            }
-            // The variable's own music is sung by the voice using it.
-            for (_, e) in part.tl.lanes.values_mut().flatten() {
-                for n in e.notes_mut() {
-                    if n.lyric_voice == CAPTURE_VOICE {
-                        n.lyric_voice = tag;
-                    }
-                }
             }
             if let Some(change) = staff_after {
                 self.voice_staff.insert(tag, change);
@@ -991,7 +993,7 @@ impl<'src> WalkState<'src> {
                 }
                 self.flush_voice();
                 let at = self.pos;
-                let semitones = self.transpose_semitones();
+                let delta = self.transpose_delta();
                 for mut pb in parts {
                     pb.uid = self.fresh_uid();
                     // An unnamed staff used inside a named one is that staff
@@ -1003,8 +1005,8 @@ impl<'src> WalkState<'src> {
                             pb.id = id.clone();
                         }
                     }
-                    if semitones != 0 {
-                        transpose_notes(&mut pb.tl, semitones);
+                    if delta != (0, 0) {
+                        transpose_timeline(&mut pb.tl, delta);
                     }
                     pb.tl = std::mem::take(&mut pb.tl).shifted(at);
                     self.part_counter += 1;
@@ -1053,9 +1055,10 @@ impl<'src> WalkState<'src> {
             );
             Pitch::with_alter(step, alter, octave)
         };
-        // Apply any active \transpose intervals
-        if !self.transpose_stack.is_empty() {
-            let p = pitch.transposed(self.transpose_semitones());
+        // Apply any active \transpose intervals (preserving diatonic spelling).
+        let (diatonic, chromatic) = self.transpose_delta();
+        if (diatonic, chromatic) != (0, 0) {
+            let p = pitch.transpose_diatonic(diatonic, chromatic);
             Pitch {
                 octave: self.bounded_octave(p.octave),
                 ..p
@@ -1065,13 +1068,31 @@ impl<'src> WalkState<'src> {
         }
     }
 
-    /// The semitones the active `\transpose`s move a pitch by (0: none).
-    pub(super) fn transpose_semitones(&self) -> i32 {
+    /// Cumulative `(diatonic_steps, chromatic_semitones)` of active `\transpose`s.
+    pub(super) fn transpose_delta(&self) -> (i32, i32) {
         self.transpose_stack
             .iter()
-            .map(|(from, to)| to.midi_number() - from.midi_number())
-            .fold(0, i32::saturating_add)
-            .clamp(-1200, 1200)
+            .fold((0i32, 0i32), |(d, c), (from, to)| {
+                let dd = (to.octave * 7 + to.step.index()) - (from.octave * 7 + from.step.index());
+                let dc = to.midi_number() - from.midi_number();
+                (
+                    d.saturating_add(dd).clamp(-700, 700),
+                    c.saturating_add(dc).clamp(-1200, 1200),
+                )
+            })
+    }
+
+    /// Transpose a key signature by the active `\transpose` stack.
+    pub(super) fn transpose_key(
+        &self,
+        key: crate::ir::measure::KeySignature,
+    ) -> crate::ir::measure::KeySignature {
+        let delta = self.transpose_delta();
+        if delta == (0, 0) {
+            key
+        } else {
+            transpose_key_by(key, delta)
+        }
     }
 
     /// `octave` if within [`PITCH_OCTAVES`], else the nearest octave in it
@@ -1112,16 +1133,43 @@ fn mentions(block: Node, source: &str, name: &str) -> bool {
     }
 }
 
-/// Move every note of `tl` by `semitones` (a variable spliced under
-/// `\transpose`), keeping octaves in [`PITCH_OCTAVES`] as reading does.
-fn transpose_notes(tl: &mut Timeline, semitones: i32) {
+/// Transpose a key signature by `(diatonic, chromatic)` steps.
+fn transpose_key_by(
+    key: crate::ir::measure::KeySignature,
+    (diatonic, chromatic): (i32, i32),
+) -> crate::ir::measure::KeySignature {
+    let (step, alter) = key.tonic();
+    let tonic = Pitch::with_alter(step, Ratio::from_integer(alter), 4)
+        .transpose_diatonic(diatonic, chromatic);
+    let mut fifths = super::pitch_to_fifths(tonic.step, tonic.alter, key.mode);
+    while fifths > 7 {
+        fifths -= 12;
+    }
+    while fifths < -7 {
+        fifths += 12;
+    }
+    crate::ir::measure::KeySignature {
+        fifths: fifths as i8,
+        mode: key.mode,
+    }
+}
+
+/// Move every note and key signature of `tl` by `(diatonic, chromatic)`
+/// (a variable spliced under `\transpose`), keeping octaves in [`PITCH_OCTAVES`].
+fn transpose_timeline(tl: &mut Timeline, delta: (i32, i32)) {
+    let (diatonic, chromatic) = delta;
     for (_, e) in tl.lanes.values_mut().flatten() {
         for n in e.notes_mut() {
-            let p = n.pitch.transposed(semitones);
+            let p = n.pitch.transpose_diatonic(diatonic, chromatic);
             n.pitch = Pitch {
                 octave: p.octave.clamp(*PITCH_OCTAVES.start(), *PITCH_OCTAVES.end()),
                 ..p
             };
+        }
+    }
+    for (_, ev) in &mut tl.events {
+        if let Event::Key(ks) = ev {
+            *ks = transpose_key_by(*ks, delta);
         }
     }
 }

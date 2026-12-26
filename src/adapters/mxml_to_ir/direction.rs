@@ -140,7 +140,7 @@ pub(super) fn convert_figured_bass_elem(fb: &mxml::FiguredBass, divisions: i64) 
 // Direction conversion
 // ---------------------------------------------------------------------------
 
-pub(super) fn convert_direction(dir: &mxml::Direction) -> Option<Direction> {
+pub(super) fn convert_direction(dir: &mxml::Direction, divisions: i64) -> Option<Direction> {
     let mut ir_dir = Direction::default();
 
     if let Some(ref p) = dir.attributes.placement {
@@ -148,6 +148,15 @@ pub(super) fn convert_direction(dir: &mxml::Direction) -> Option<Direction> {
             mdt::AboveBelow::Above => Placement::Above,
             mdt::AboveBelow::Below => Placement::Below,
         };
+    }
+    if let Some(ref staff) = dir.content.staff {
+        ir_dir.staff = staff.content.0.min(u8::MAX as u32) as u8;
+    }
+    // Per MusicXML 4.0, `<offset>` is visual-only unless `sound="yes"`.
+    if let Some(ref off) = dir.content.offset {
+        if off.attributes.sound == Some(mdt::YesNo::Yes) {
+            ir_dir.offset = Frac::new(i64::from(off.content.0), 4 * divisions.max(1));
+        }
     }
 
     for dir_type in &dir.content.direction_type {
@@ -171,16 +180,22 @@ pub(super) fn convert_direction(dir: &mxml::Direction) -> Option<Direction> {
                 });
             }
             mxml::DirectionTypeContents::Words(words_vec) => {
-                if let Some(words) = words_vec.first() {
-                    let text = words.content.clone();
-                    if !text.is_empty() {
-                        ir_dir.text = Some(TextDirection {
-                            text,
-                            placement: ir_dir.placement,
-                            font_style: words.attributes.font_style.as_ref().map(font_style),
-                            font_weight: words.attributes.font_weight.as_ref().map(font_weight),
-                        });
-                    }
+                let text: String = words_vec
+                    .iter()
+                    .map(|w| w.content.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    let first = words_vec.first();
+                    ir_dir.text = Some(TextDirection {
+                        text,
+                        placement: ir_dir.placement,
+                        font_style: first
+                            .and_then(|w| w.attributes.font_style.as_ref().map(font_style)),
+                        font_weight: first
+                            .and_then(|w| w.attributes.font_weight.as_ref().map(font_weight)),
+                    });
                 }
             }
             mxml::DirectionTypeContents::Rehearsal(rehearsal_vec) => {
@@ -323,7 +338,7 @@ fn degree_type(dt: &mdt::DegreeTypeValue) -> DegreeType {
 }
 
 /// A `<dynamics>` mark's dynamic (none for `<other-dynamics>`).
-fn dynamic_type(dt: &mxml::DynamicsType) -> Option<DynamicType> {
+pub(super) fn dynamic_type(dt: &mxml::DynamicsType) -> Option<DynamicType> {
     Some(match dt {
         mxml::DynamicsType::P(_) => DynamicType::P,
         mxml::DynamicsType::Pp(_) => DynamicType::Pp,

@@ -28,7 +28,7 @@ use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
 use _core::adapters::ly_to_ir::LyToIrAdapter;
 use _core::adapters::midi_to_ir::MidiToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::score::Score;
 
 use std::path::PathBuf;
@@ -268,8 +268,7 @@ fn fidelity_scoreboard() {
             continue;
         };
         let after = safe(|| {
-            let doc = LyToIrAdapter::new().convert_str_to_music(&src).ok()?;
-            let out = IrToLyAdapter::new().convert_music(&doc).ok()?;
+            let out = IrToLyAdapter::new().convert(&before).ok()?;
             LyToIrAdapter::new().convert_str(&out).ok()
         });
         record(&mut ly, &name, &before, after.as_ref());
@@ -331,16 +330,13 @@ fn fidelity_scoreboard() {
     let mut xml_abc = Board::default();
     let mut xml_krn = Board::default();
     for (name, before) in &xml_scores {
-        let doc = _core::ir::lift::lift_to_music(before);
-        let d = doc.clone();
-        let after_abc = safe(move || {
-            let out = IrToAbcAdapter::new().convert_music(&d).ok()?;
+        let after_abc = safe(|| {
+            let out = IrToAbcAdapter::new().convert(before).ok()?;
             AbcToIrAdapter::new().convert_str(&out).ok()
         });
         record(&mut xml_abc, name, before, after_abc.as_ref());
-        let d = doc.clone();
-        let after_krn = safe(move || {
-            let out = IrToHumdrumAdapter::new().convert_music(&d).ok()?;
+        let after_krn = safe(|| {
+            let out = IrToHumdrumAdapter::new().convert(before).ok()?;
             HumdrumToIrAdapter::new().convert_str(&out).ok()
         });
         record(&mut xml_krn, name, before, after_krn.as_ref());
@@ -358,8 +354,7 @@ fn fidelity_scoreboard() {
             continue;
         };
         let after = safe(|| {
-            let doc = _core::ir::lift::lift_to_music(&before);
-            let out = IrToAbcAdapter::new().convert_music(&doc).ok()?;
+            let out = IrToAbcAdapter::new().convert(&before).ok()?;
             AbcToIrAdapter::new().convert_str(&out).ok()
         });
         record(&mut abc, &name, &before, after.as_ref());

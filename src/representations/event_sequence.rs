@@ -73,14 +73,14 @@ pub struct EventSequence {
 impl EventSequence {
     /// First code of the velocity-set range.
     fn offset_velocity(&self) -> u32 {
-        OFFSET_TIME_SHIFT + self.max_time_shift
+        OFFSET_TIME_SHIFT.saturating_add(self.max_time_shift)
     }
 
     /// The size of the event vocabulary.
     pub fn vocab_size(&self) -> u32 {
-        let mut v = OFFSET_TIME_SHIFT + self.max_time_shift;
+        let mut v = OFFSET_TIME_SHIFT.saturating_add(self.max_time_shift);
         if self.encode_velocity {
-            v += self.velocity_bins as u32;
+            v = v.saturating_add(self.velocity_bins as u32);
         }
         v
     }
@@ -94,7 +94,7 @@ impl EventSequence {
             format!("note-off:{}", code - OFFSET_NOTE_OFF)
         } else if code < off_vel {
             format!("time-shift:{}", code - OFFSET_TIME_SHIFT + 1)
-        } else if self.encode_velocity && code < off_vel + self.velocity_bins as u32 {
+        } else if self.encode_velocity && code < off_vel.saturating_add(self.velocity_bins as u32) {
             format!("velocity:{}", code - off_vel)
         } else {
             format!("unknown:{code}")
@@ -123,8 +123,9 @@ pub fn to_event_sequence(arr: &NoteArray, opts: &EventOptions) -> EventSequence 
     // would underflow in `velocity_to_bin`. Both are reachable from the PyO3
     // wrapper, which accepts arbitrary values. Clamp to a valid vocabulary and
     // record the effective values so decode stays consistent.
-    let max_time_shift = opts.max_time_shift.max(1);
     let velocity_bins = opts.velocity_bins.max(1);
+    let max_shift_cap = u32::MAX - OFFSET_TIME_SHIFT - velocity_bins as u32;
+    let max_time_shift = opts.max_time_shift.clamp(1, max_shift_cap);
     let off_velocity = OFFSET_TIME_SHIFT + max_time_shift;
 
     // Build timed (time, code) events. Notes are already sorted by
@@ -140,7 +141,10 @@ pub fn to_event_sequence(arr: &NoteArray, opts: &EventOptions) -> EventSequence 
             }
         }
         timed.push((n.onset, OFFSET_NOTE_ON + n.pitch as u32));
-        timed.push((n.onset + n.duration, OFFSET_NOTE_OFF + n.pitch as u32));
+        timed.push((
+            n.onset.saturating_add(n.duration),
+            OFFSET_NOTE_OFF + n.pitch as u32,
+        ));
     }
 
     // Stable sort by time keeps velocity-set before its note-on, and a note-off
@@ -208,7 +212,7 @@ pub fn from_event_sequence(seq: &EventSequence) -> NoteArray {
                 }
             }
         } else if code < off_velocity {
-            time += code - OFFSET_TIME_SHIFT + 1;
+            time = time.saturating_add(code - OFFSET_TIME_SHIFT + 1);
         } else if seq.encode_velocity {
             let bin = code - off_velocity;
             velocity = bin_to_velocity(bin, seq.velocity_bins);
@@ -225,31 +229,37 @@ pub fn from_event_sequence(seq: &EventSequence) -> NoteArray {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::articulation::DynamicType;
+    use crate::ir::articulation::{DynamicMark, DynamicType};
     use crate::ir::duration::Duration;
-    use crate::ir::music::{Music, MusicDocument};
+    use crate::ir::measure::Measure;
+    use crate::ir::note::{Chord, Note, Rest, VoiceElement};
+    use crate::ir::part::Part;
     use crate::ir::pitch::{Pitch, PitchStep};
+    use crate::ir::score::{Score, ScoreChild};
+    use crate::ir::voice::Voice;
     use crate::representations::note_array::to_note_array;
 
-    fn note(step: PitchStep, octave: i32, dur: Duration) -> Music {
-        Music::Note {
-            pitch: Pitch::new(step, octave),
-            duration: dur,
-            annotations: vec![],
-        }
+    fn note(step: PitchStep, octave: i32, dur: Duration) -> VoiceElement {
+        VoiceElement::Note(Box::new(Note::new(Pitch::new(step, octave), dur)))
     }
 
-    fn array_from(music: Music, resolution: u16) -> NoteArray {
-        to_note_array(&MusicDocument::new(music), resolution)
+    fn array_from(elems: Vec<VoiceElement>, resolution: u16) -> NoteArray {
+        let mut m = Measure::new(1);
+        let mut v = Voice::new(1);
+        v.elements = elems;
+        m.voices.push(v);
+        let mut p = Part::new("P1");
+        p.measures.push(m);
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+        crate::ir::marks::hoist(&mut s);
+        to_note_array(&s, resolution)
     }
 
     #[test]
     fn test_single_note_event_codes() {
-        // C4 quarter at resolution 24 (quarter = 24 steps), default options.
-        let arr = array_from(note(PitchStep::C, 4, Duration::quarter()), 24);
+        let arr = array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 24);
         let seq = to_event_sequence(&arr, &EventOptions::default());
-        // velocity 90 (no dynamic) → bin 22 → 356+22 = 378; note-on 60;
-        // time-shift 24 → 256+23 = 279; note-off 188.
         assert_eq!(seq.codes, vec![378, 60, 279, 188]);
         assert_eq!(seq.event_name(378), "velocity:22");
         assert_eq!(seq.event_name(60), "note-on:60");
@@ -259,9 +269,7 @@ mod tests {
 
     #[test]
     fn test_time_shift_decomposition() {
-        // Quarter at resolution 480 = 480 steps; max_time_shift 100 →
-        // 4 × (256+99=355) + (256+79=335).
-        let arr = array_from(note(PitchStep::C, 4, Duration::quarter()), 480);
+        let arr = array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 480);
         let seq = to_event_sequence(&arr, &EventOptions::default());
         let shifts: Vec<u32> = seq
             .codes
@@ -274,18 +282,18 @@ mod tests {
 
     #[test]
     fn test_roundtrip_melody_exact() {
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::D, 4, Duration::quarter()),
-            note(PitchStep::E, 4, Duration::half()),
-        ]);
-        let arr = array_from(m, 24);
+        let arr = array_from(
+            vec![
+                note(PitchStep::C, 4, Duration::quarter()),
+                note(PitchStep::D, 4, Duration::quarter()),
+                note(PitchStep::E, 4, Duration::half()),
+            ],
+            24,
+        );
         let seq = to_event_sequence(&arr, &EventOptions::default());
         assert_same_but_velocity_bins(&arr, &from_event_sequence(&seq));
     }
 
-    /// Onsets, durations and pitches exact; velocities within one of the
-    /// 32 velocity bins (4 apart).
     fn assert_same_but_velocity_bins(a: &NoteArray, b: &NoteArray) {
         let key = |n: &NoteRow| (n.onset, n.duration, n.pitch);
         assert_eq!(
@@ -299,43 +307,39 @@ mod tests {
 
     #[test]
     fn test_roundtrip_chord_exact() {
-        let m = Music::Chord {
-            pitches: vec![
-                (Pitch::new(PitchStep::C, 4), vec![]),
-                (Pitch::new(PitchStep::E, 4), vec![]),
-                (Pitch::new(PitchStep::G, 4), vec![]),
+        let chord = Chord::new(
+            Duration::half(),
+            vec![
+                Note::new(Pitch::new(PitchStep::C, 4), Duration::half()),
+                Note::new(Pitch::new(PitchStep::E, 4), Duration::half()),
+                Note::new(Pitch::new(PitchStep::G, 4), Duration::half()),
             ],
-            duration: Duration::half(),
-            annotations: vec![],
-        };
-        let arr = array_from(m, 24);
+        );
+        let arr = array_from(vec![VoiceElement::Chord(chord)], 24);
         let seq = to_event_sequence(&arr, &EventOptions::default());
         assert_same_but_velocity_bins(&arr, &from_event_sequence(&seq));
     }
 
     #[test]
     fn test_velocity_change_roundtrips_banded() {
-        let mut soft = note(PitchStep::C, 4, Duration::quarter());
-        if let Music::Note { annotations, .. } = &mut soft {
-            annotations.push(crate::ir::annotation::Annotation::Dynamic(
-                crate::ir::articulation::DynamicMark {
-                    sign: DynamicType::Mp,
-                    placement: Default::default(),
-                },
-            ));
-        }
-        let mut loud = note(PitchStep::D, 4, Duration::quarter());
-        if let Music::Note { annotations, .. } = &mut loud {
-            annotations.push(crate::ir::annotation::Annotation::Dynamic(
-                crate::ir::articulation::DynamicMark {
-                    sign: DynamicType::F,
-                    placement: Default::default(),
-                },
-            ));
-        }
-        let arr = array_from(Music::Sequential(vec![soft, loud]), 24);
+        let mut soft = Note::new(Pitch::new(PitchStep::C, 4), Duration::quarter());
+        soft.dynamics.push(DynamicMark {
+            sign: DynamicType::Mp,
+            placement: Default::default(),
+        });
+        let mut loud = Note::new(Pitch::new(PitchStep::D, 4), Duration::quarter());
+        loud.dynamics.push(DynamicMark {
+            sign: DynamicType::F,
+            placement: Default::default(),
+        });
+        let arr = array_from(
+            vec![
+                VoiceElement::Note(Box::new(soft)),
+                VoiceElement::Note(Box::new(loud)),
+            ],
+            24,
+        );
         let seq = to_event_sequence(&arr, &EventOptions::default());
-        // Two distinct velocity-set events.
         let vel_events: Vec<u32> = seq
             .codes
             .iter()
@@ -343,13 +347,12 @@ mod tests {
             .filter(|&c| c >= seq.offset_velocity())
             .collect();
         assert_eq!(vel_events.len(), 2);
-        // mp (77) and f (95) come back within their bins.
         assert_same_but_velocity_bins(&arr, &from_event_sequence(&seq));
     }
 
     #[test]
     fn test_encode_velocity_false_has_no_velocity_events() {
-        let arr = array_from(note(PitchStep::C, 4, Duration::quarter()), 24);
+        let arr = array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 24);
         let opts = EventOptions {
             encode_velocity: false,
             ..Default::default()
@@ -359,7 +362,6 @@ mod tests {
             .codes
             .iter()
             .all(|&c| c < OFFSET_TIME_SHIFT + opts.max_time_shift));
-        // Onset/duration/pitch still round-trip; velocity falls back to default.
         let back = from_event_sequence(&seq);
         assert_eq!(back.notes.len(), 1);
         assert_eq!(back.notes[0].pitch, 60);
@@ -370,13 +372,12 @@ mod tests {
     #[test]
     fn test_vocab_size() {
         let seq = to_event_sequence(
-            &array_from(note(PitchStep::C, 4, Duration::quarter()), 24),
+            &array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 24),
             &EventOptions::default(),
         );
-        // 256 + 100 time-shift + 32 velocity.
         assert_eq!(seq.vocab_size(), 388);
         let seq2 = to_event_sequence(
-            &array_from(note(PitchStep::C, 4, Duration::quarter()), 24),
+            &array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 24),
             &EventOptions {
                 encode_velocity: false,
                 ..Default::default()
@@ -387,27 +388,41 @@ mod tests {
 
     #[test]
     fn test_zero_max_time_shift_terminates() {
-        // max_time_shift == 0 used to be an infinite loop + unbounded OOM for any
-        // note not at time 0. Must terminate and clamp to a valid vocabulary.
         let arr = array_from(
-            Music::Sequential(vec![
-                Music::Rest {
-                    duration: Duration::quarter(),
-                    is_measure_rest: false,
-                },
+            vec![
+                VoiceElement::Rest(Rest::new(Duration::quarter())),
                 note(PitchStep::C, 4, Duration::quarter()),
-            ]),
+            ],
             480,
         );
         let opts = EventOptions {
             max_time_shift: 0,
-            velocity_bins: 0, // also degenerate: must not underflow
+            velocity_bins: 0,
             encode_velocity: true,
         };
         let seq = to_event_sequence(&arr, &opts);
         assert!(seq.max_time_shift >= 1);
         assert!(seq.velocity_bins >= 1);
-        // Decode must not panic either.
+        let _ = from_event_sequence(&seq);
+    }
+
+    #[test]
+    fn test_extreme_u32_values_do_not_overflow() {
+        let arr = NoteArray {
+            resolution: 480,
+            notes: vec![NoteRow {
+                onset: u32::MAX - 10,
+                duration: 100,
+                pitch: 60,
+                velocity: 90,
+            }],
+        };
+        let opts = EventOptions {
+            max_time_shift: u32::MAX,
+            velocity_bins: 32,
+            encode_velocity: true,
+        };
+        let seq = to_event_sequence(&arr, &opts);
         let _ = from_event_sequence(&seq);
     }
 }

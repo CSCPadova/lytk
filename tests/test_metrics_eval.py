@@ -26,9 +26,33 @@ def test_js_similarity_end_to_end():
     # Descriptor extraction wired through lytk.compute_metrics; identical corpora
     # score 100 (or None if a descriptor has zero variance across the sample).
     paths = sorted(Path("tests/fixtures/xml").glob("*.xml"))[:6]
-    docs = [lytk.from_musicxml(str(p)).to_music_document() for p in paths]
+    docs = [lytk.from_musicxml(p) for p in paths]
     score = metrics.js_similarity(docs, docs)
     assert score is None or score == pytest.approx(100.0, abs=1e-3)
+
+
+def test_aggregate_filters_non_finite_and_unions_keys():
+    rows = [
+        {"a": 1.0, "b": float("nan")},
+        {"a": 3.0, "b": 2.0, "c": 5.0},
+    ]
+    agg = metrics.aggregate_descriptor_stats(rows)
+    assert set(agg) == {"a", "b", "c"}
+    assert agg["a"]["mean"] == pytest.approx(2.0) and agg["a"]["n"] == 2
+    assert agg["b"]["mean"] == pytest.approx(2.0) and agg["b"]["n"] == 1
+    assert agg["c"]["mean"] == pytest.approx(5.0) and agg["c"]["n"] == 1
+
+
+def test_js_empty_metrics_returns_none():
+    agg = {"a": {"mean": 0.5, "std": 0.1, "n": 5}}
+    assert metrics.js_descriptor_similarity(agg, agg, metrics=()) is None
+
+
+def test_fmd_1d_embeddings_and_empty_lilybert():
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((10, 1))
+    assert metrics.frechet_music_distance(x, x) == pytest.approx(0.0, abs=1e-6)
+    assert metrics.lilybert_embed([], "unused-model-id").shape == (0, 0)
 
 
 def test_fmd_identical_sets_zero():

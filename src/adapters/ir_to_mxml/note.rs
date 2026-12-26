@@ -50,7 +50,7 @@ impl IrToMxmlAdapter {
                 alter,
                 octave: mxml::Octave {
                     attributes: (),
-                    content: mdt::Octave(note.pitch.octave as u8),
+                    content: mdt::Octave(note.pitch.octave.clamp(0, 9) as u8),
                 },
             },
         };
@@ -164,26 +164,7 @@ impl IrToMxmlAdapter {
         };
 
         // Time modification (tuplets)
-        let time_modification =
-            if note.duration.tuplet_actual != 1 || note.duration.tuplet_normal != 1 {
-                Some(mxml::TimeModification {
-                    attributes: (),
-                    content: mxml::TimeModificationContents {
-                        actual_notes: mxml::ActualNotes {
-                            attributes: (),
-                            content: mdt::NonNegativeInteger(note.duration.tuplet_actual as u32),
-                        },
-                        normal_notes: mxml::NormalNotes {
-                            attributes: (),
-                            content: mdt::NonNegativeInteger(note.duration.tuplet_normal as u32),
-                        },
-                        normal_type: None,
-                        normal_dot: vec![],
-                    },
-                })
-            } else {
-                None
-            };
+        let time_modification = build_time_modification(&note.duration);
 
         // Stem
         let stem = note.stem_direction.map(|s| mxml::Stem {
@@ -269,7 +250,7 @@ impl IrToMxmlAdapter {
         });
         let display_octave = rest.display_octave.map(|oct| mxml::DisplayOctave {
             attributes: (),
-            content: mdt::Octave(oct as u8),
+            content: mdt::Octave(oct.clamp(0, 9) as u8),
         });
 
         let rest_el = mxml::Rest {
@@ -324,52 +305,13 @@ impl IrToMxmlAdapter {
             None
         };
 
-        let time_modification =
-            if rest.duration.tuplet_actual != 1 || rest.duration.tuplet_normal != 1 {
-                Some(mxml::TimeModification {
-                    attributes: (),
-                    content: mxml::TimeModificationContents {
-                        actual_notes: mxml::ActualNotes {
-                            attributes: (),
-                            content: mdt::NonNegativeInteger(rest.duration.tuplet_actual as u32),
-                        },
-                        normal_notes: mxml::NormalNotes {
-                            attributes: (),
-                            content: mdt::NonNegativeInteger(rest.duration.tuplet_normal as u32),
-                        },
-                        normal_type: None,
-                        normal_dot: vec![],
-                    },
-                })
-            } else {
-                None
-            };
+        let time_modification = build_time_modification(&rest.duration);
 
         // Notations (fermata, tuplet display)
         let mut notation_items: Vec<mxml::NotationContentTypes> = Vec::new();
 
         if let Some(tuplet) = &rest.tuplet {
-            notation_items.push(mxml::NotationContentTypes::Tuplet(mxml::Tuplet {
-                attributes: mxml::TupletAttributes {
-                    r#type: start_stop_to_mxml_ss(&tuplet.tuplet_type),
-                    bracket: if tuplet.bracket {
-                        Some(mdt::YesNo::Yes)
-                    } else {
-                        None
-                    },
-                    default_x: None,
-                    default_y: None,
-                    id: None,
-                    line_shape: None,
-                    number: None,
-                    placement: None,
-                    relative_x: None,
-                    relative_y: None,
-                    show_number: None,
-                    show_type: None,
-                },
-                content: mxml::TupletContents::default(),
-            }));
+            notation_items.push(build_tuplet_notation(tuplet));
         }
 
         if let Some(fermata) = &rest.fermata {
@@ -432,6 +374,59 @@ impl IrToMxmlAdapter {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+fn build_time_modification(dur: &crate::ir::duration::Duration) -> Option<mxml::TimeModification> {
+    if dur.tuplet_actual == 1 && dur.tuplet_normal == 1 {
+        return None;
+    }
+    Some(mxml::TimeModification {
+        attributes: (),
+        content: mxml::TimeModificationContents {
+            actual_notes: mxml::ActualNotes {
+                attributes: (),
+                content: mdt::NonNegativeInteger(dur.tuplet_actual as u32),
+            },
+            normal_notes: mxml::NormalNotes {
+                attributes: (),
+                content: mdt::NonNegativeInteger(dur.tuplet_normal as u32),
+            },
+            normal_type: None,
+            normal_dot: vec![],
+        },
+    })
+}
+
+fn build_tuplet_notation(
+    tuplet: &crate::ir::articulation::TupletDisplay,
+) -> mxml::NotationContentTypes {
+    use crate::ir::articulation::ShowNumber;
+    let show_number = tuplet.show_number.map(|sn| match sn {
+        ShowNumber::Actual => mdt::ShowTuplet::Actual,
+        ShowNumber::Both => mdt::ShowTuplet::Both,
+        ShowNumber::NoNumber => mdt::ShowTuplet::None,
+    });
+    mxml::NotationContentTypes::Tuplet(mxml::Tuplet {
+        attributes: mxml::TupletAttributes {
+            r#type: start_stop_to_mxml_ss(&tuplet.tuplet_type),
+            bracket: if tuplet.bracket {
+                Some(mdt::YesNo::Yes)
+            } else {
+                None
+            },
+            default_x: None,
+            default_y: None,
+            id: None,
+            line_shape: None,
+            number: None,
+            placement: None,
+            relative_x: None,
+            relative_y: None,
+            show_number,
+            show_type: None,
+        },
+        content: mxml::TupletContents::default(),
+    })
+}
 
 fn build_ties(ties: &[crate::ir::TieEvent]) -> Vec<mxml::Tie> {
     ties.iter()
@@ -524,27 +519,7 @@ fn build_note_notations(note: &Note, chord_arpeggio: Option<ArpeggioType>) -> Ve
 
     // Tuplet display
     if let Some(tuplet) = &note.tuplet {
-        items.push(mxml::NotationContentTypes::Tuplet(mxml::Tuplet {
-            attributes: mxml::TupletAttributes {
-                r#type: start_stop_to_mxml_ss(&tuplet.tuplet_type),
-                bracket: if tuplet.bracket {
-                    Some(mdt::YesNo::Yes)
-                } else {
-                    None
-                },
-                default_x: None,
-                default_y: None,
-                id: None,
-                line_shape: None,
-                number: None,
-                placement: None,
-                relative_x: None,
-                relative_y: None,
-                show_number: None,
-                show_type: None,
-            },
-            content: mxml::TupletContents::default(),
-        }));
+        items.push(build_tuplet_notation(tuplet));
     }
 
     // Fermata

@@ -1539,7 +1539,7 @@ fn extra_creators() {
 
 #[test]
 fn part_group_number_preserved() {
-    let mut group = crate::ir::score::PartGroup::new(crate::ir::music::ContextType::StaffGroup);
+    let mut group = crate::ir::score::PartGroup::new(crate::ir::score::ContextType::StaffGroup);
     group.number = 3;
     group.children.push(ScoreChild::Part(Part::new("P1")));
     let mut score = Score::new();
@@ -1608,51 +1608,6 @@ fn sound_element_merged() {
         sound_count, 1,
         "should merge into single sound element: {xml}"
     );
-}
-
-#[test]
-fn test_music_to_mxml_round_trip() {
-    use crate::adapters::FromMusicAdapter;
-    use crate::ir::music::{ContextType, Music, MusicDocument};
-    use crate::ir::pitch::{Pitch, PitchStep};
-
-    let music = Music::Sequential(vec![
-        Music::TimeSignature(TimeSignature {
-            beats: "4".to_string(),
-            beat_type: 4,
-            symbol: None,
-        }),
-        Music::Note {
-            pitch: Pitch::new(PitchStep::C, 4),
-            duration: Duration::quarter(),
-            annotations: vec![],
-        },
-        Music::Note {
-            pitch: Pitch::new(PitchStep::D, 4),
-            duration: Duration::quarter(),
-            annotations: vec![],
-        },
-        Music::Note {
-            pitch: Pitch::new(PitchStep::E, 4),
-            duration: Duration::quarter(),
-            annotations: vec![],
-        },
-        Music::Note {
-            pitch: Pitch::new(PitchStep::F, 4),
-            duration: Duration::quarter(),
-            annotations: vec![],
-        },
-    ])
-    .in_context(ContextType::Staff, None);
-
-    let doc = MusicDocument::new(music);
-
-    let adapter = IrToMxmlAdapter::new();
-    let xml = adapter.convert_music(&doc).unwrap();
-
-    assert!(xml.contains("<note"), "should contain notes");
-    assert!(xml.contains("<time>"), "should contain time signature");
-    assert!(xml.contains("<step>C</step>"), "should contain C note");
 }
 
 // ---------------------------------------------------------------------------

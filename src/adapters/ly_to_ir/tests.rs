@@ -2675,8 +2675,8 @@ melB = { g'4 a' b' c'' }
             "d'8:16 should have 1 tremolo mark"
         );
         assert_eq!(
-            notes[2].tremolo_marks, 4,
-            "e'2:32 should have 4 tremolo marks"
+            notes[2].tremolo_marks, 3,
+            "e'2:32 should have 3 tremolo marks (half note has 0 stem beams)"
         );
     }
 
@@ -2890,83 +2890,6 @@ scoreAll = {
             total_measures > 50,
             "should produce many measures, got {total_measures}"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // Music tree (Layer 1) round-trip tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_ly_to_music_simple() {
-        use crate::adapters::ToMusicAdapter;
-        use crate::ir::music::Music;
-
-        let adapter = LyToIrAdapter::new();
-        let doc = adapter.convert_str_to_music(r#"{ c'4 d' e' f' }"#).unwrap();
-
-        // The Music tree should contain note events
-        fn count_notes(m: &Music) -> usize {
-            match m {
-                Music::Note { .. } => 1,
-                Music::Sequential(v) | Music::Simultaneous(v) => v.iter().map(count_notes).sum(),
-                Music::Context { content, .. }
-                | Music::Grace { content, .. }
-                | Music::Tuplet { content, .. }
-                | Music::Variable { content, .. }
-                | Music::Repeat { body: content, .. } => count_notes(content),
-                _ => 0,
-            }
-        }
-
-        assert!(count_notes(&doc.music) >= 4, "should have at least 4 notes");
-    }
-
-    #[test]
-    fn test_ly_to_music_round_trip() {
-        use crate::adapters::ir_to_ly::IrToLyAdapter;
-        use crate::adapters::{FromMusicAdapter, ToMusicAdapter};
-
-        let adapter = LyToIrAdapter::new();
-        let doc = adapter.convert_str_to_music(r#"{ c'4 d' e' f' }"#).unwrap();
-
-        // Convert Music tree back to LilyPond
-        let emitter = IrToLyAdapter::new();
-        let ly_output = emitter.convert_music(&doc).unwrap();
-
-        // Should contain the note names
-        assert!(
-            ly_output.contains("c'"),
-            "output should contain c': {}",
-            ly_output
-        );
-        assert!(
-            ly_output.contains("d'"),
-            "output should contain d': {}",
-            ly_output
-        );
-    }
-
-    #[test]
-    fn test_ly_to_music_with_time_sig() {
-        use crate::adapters::ToMusicAdapter;
-        use crate::ir::music::Music;
-
-        let adapter = LyToIrAdapter::new();
-        let doc = adapter
-            .convert_str_to_music(r#"{ \time 3/4 c'4 d' e' }"#)
-            .unwrap();
-
-        // Should contain a TimeSignature event
-        fn has_time_sig(m: &Music) -> bool {
-            match m {
-                Music::TimeSignature(_) => true,
-                Music::Sequential(v) | Music::Simultaneous(v) => v.iter().any(has_time_sig),
-                Music::Context { content, .. } => has_time_sig(content),
-                _ => false,
-            }
-        }
-
-        assert!(has_time_sig(&doc.music), "should contain a TimeSignature");
     }
 
     // -----------------------------------------------------------------------
@@ -4888,13 +4811,12 @@ mod parallel_music {
 mod bare_simultaneous_branches {
     use crate::adapters::ly_to_ir::LyToIrAdapter;
     use crate::adapters::ToIrAdapter;
-    use crate::ir::lift::lift_to_music;
     use crate::representations::to_note_array;
 
     /// Every note as (onset in eighths, MIDI number), sorted.
     fn played(src: &str) -> Vec<(u32, u8)> {
         let score = LyToIrAdapter::new().convert_str(src).expect("reads");
-        to_note_array(&lift_to_music(&score), 2)
+        to_note_array(&score, 2)
             .notes
             .iter()
             .map(|n| (n.onset, n.pitch))
@@ -4991,13 +4913,12 @@ mod bare_simultaneous_branches {
 mod simultaneous_voice_sides {
     use crate::adapters::ly_to_ir::LyToIrAdapter;
     use crate::adapters::ToIrAdapter;
-    use crate::ir::lift::lift_to_music;
     use crate::representations::to_note_array;
 
     /// Every note as (onset in eighths, MIDI number), sorted.
     fn played(src: &str) -> Vec<(u32, u8)> {
         let score = LyToIrAdapter::new().convert_str(src).expect("reads");
-        let mut notes: Vec<(u32, u8)> = to_note_array(&lift_to_music(&score), 2)
+        let mut notes: Vec<(u32, u8)> = to_note_array(&score, 2)
             .notes
             .iter()
             .map(|n| (n.onset, n.pitch))

@@ -9,6 +9,10 @@ fn shortest() -> Frac {
     Frac::new(1, 128)
 }
 
+/// Most pieces a single call splits a duration into, guarding against
+/// adversarial/corrupted IR values (e.g., `2^40` whole notes).
+const MAX_PIECES: usize = 64;
+
 /// Spell `len` (whole notes, sounding) as written values to tie together,
 /// longest first, each at most single-dotted. Inside a tuplet (`ratio` =
 /// actual:normal, e.g. 3:2) the values are the written ones and carry the
@@ -20,6 +24,15 @@ pub(crate) fn notate(len: Frac, ratio: Option<(u8, u8)>) -> Vec<Duration> {
     let mut out = Vec::new();
     let zero = Frac::from_integer(0);
     while rest > zero {
+        if out.len() >= MAX_PIECES {
+            let mut d = Duration::new(rest);
+            if ratio.is_some() {
+                d.tuplet_actual = actual;
+                d.tuplet_normal = normal;
+            }
+            out.push(d);
+            break;
+        }
         let mut base = Frac::from_integer(2); // breve
         while base > rest && base >= shortest() {
             base /= Frac::from_integer(2);

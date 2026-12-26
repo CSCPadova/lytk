@@ -25,6 +25,11 @@ from typing import Annotated, Any, Callable, Optional
 import typer
 
 import lytk
+from lytk._formats import (
+    CLI_FORMAT_TO_EXT as _FORMAT_EXT,
+    EXT_TO_CLI_FORMAT as _EXT_FORMAT,
+    FORMAT_ALIASES as _FORMAT_NAMES,
+)
 
 app = typer.Typer(
     name="lytk",
@@ -49,29 +54,6 @@ class Format(str, Enum):
     krn = "krn"
 
 
-_EXT_FORMAT = {
-    ".ly": "ly",
-    ".ily": "ly",
-    ".xml": "xml",
-    ".musicxml": "xml",
-    ".mxl": "mxl",
-    ".mid": "midi",
-    ".midi": "midi",
-    ".abc": "abc",
-    ".krn": "krn",
-    ".kern": "krn",
-}
-_FORMAT_EXT = {"ly": ".ly", "xml": ".xml", "mxl": ".mxl", "midi": ".mid", "abc": ".abc", "krn": ".krn"}
-# Spellings accepted for a format in a batch-job file.
-_FORMAT_NAMES = {
-    **{f.value: f.value for f in Format},
-    "ily": "ly",
-    "lilypond": "ly",
-    "musicxml": "xml",
-    "mid": "midi",
-    "kern": "krn",
-    "humdrum": "krn",
-}
 _FORMATS = "ly|xml|mxl|midi|abc|krn"
 
 
@@ -155,41 +137,39 @@ def read_score(path: str, forced: Format | str | None = None, include: list[str]
     return score
 
 
-def _read_movements(path: str, forced: Format | None, include: list[str] | None = None) -> list[lytk.Score]:
+def _read_movements(path: str, forced: Format | str | None, include: list[str] | None = None) -> list[lytk.Score]:
     """Every movement: one per ``\\score`` block or top-level music expression
     of a LilyPond file, one per tune of an ABC file."""
     fmt = _input_format(path, forced)
-    if path == "-" and fmt == "ly":
-        movements = lytk.from_lilypond_movements_string(sys.stdin.buffer.read().decode("utf-8"), include_paths=include)
-    elif path == "-" or fmt not in ("ly", "abc"):
+    if path == "-":
+        raw = sys.stdin.buffer.read()
+        if fmt == "ly":
+            text = raw.decode("utf-8")
+            movements = lytk.from_lilypond_movements_string(text, include_paths=include)
+            if not movements:
+                movements = [lytk.from_lilypond_string(text, include_paths=include)]
+        elif fmt == "abc":
+            text = raw.decode("utf-8")
+            movements = lytk.from_abc_tunes_string(text)
+            if not movements:
+                movements = [lytk.from_abc_string(text)]
+        else:
+            movements = [_parse_bytes(raw, fmt, include)]
+    elif fmt not in ("ly", "abc"):
         return [read_score(path, forced, include)]
     elif not Path(path).is_file():
         raise CliError(f"no such file: {path}")
     elif fmt == "ly":
         movements = lytk.from_lilypond_movements(path, include_paths=include)
+        if not movements:
+            movements = [lytk.from_lilypond(path, include_paths=include)]
     else:
         movements = lytk.from_abc_tunes(path)
-    if not movements:
-        return [read_score(path, forced, include)]
+        if not movements:
+            movements = [lytk.from_abc(path)]
     # Every movement has the file's findings: report them once.
     _report(path, movements[0].diagnostics)
     return movements
-
-
-def _read_music_movements(path: str, include: list[str] | None = None) -> list[lytk.MusicDocument]:
-    """Every movement of a LilyPond file as a Music tree."""
-    if path == "-":
-        text = sys.stdin.buffer.read().decode("utf-8")
-        scores = lytk.from_lilypond_movements_string(text, include_paths=include)
-        docs = [s.to_music_document() for s in scores]
-    elif not Path(path).is_file():
-        raise CliError(f"no such file: {path}")
-    else:
-        docs = lytk.from_lilypond_music_movements(path, include_paths=include)
-    if not docs:
-        raise CliError(f"no music in {path}")
-    _report(path, docs[0].diagnostics)
-    return docs
 
 
 def _write_movements(items: list[bytes], output: str, ext: str) -> None:
@@ -232,30 +212,15 @@ def write_score(score: lytk.Score, path: str, forced: Format | str | None = None
     write_bytes(path, render(score, _output_format(path, forced)))
 
 
-def _ly_to_ly(inp: str, out: str, fmt: Format | None, from_: Format | None) -> bool:
-    """Both ends LilyPond? Those go through the Music tree, which keeps the
-    source's contexts and structure instead of rebuilding it from measures."""
-    try:
-        return _input_format(inp, from_) == "ly" and _output_format(out, fmt) == "ly"
-    except CliError:
-        return False
-
-
 def _transform(
     inp: str,
     out: str,
     fmt: Format | None,
     from_: Format | None,
-    apply: Callable[[Any], Any],
+    apply: Callable[[lytk.Score], lytk.Score],
     include: list[str] | None = None,
 ) -> None:
-    """Read, apply a transform (they take a Score or a MusicDocument) to every
-    movement, write."""
-    if _ly_to_ly(inp, out, fmt, from_):
-        docs = _read_music_movements(inp, include)
-        items = [lytk.to_lilypond_music(apply(d)).encode("utf-8") for d in docs]
-        _write_movements(items, out, ".ly")
-        return
+    """Read, apply a transform to every movement, write."""
     out_fmt = _output_format(out, fmt)  # fail before parsing
     items = [render(apply(s), out_fmt) for s in _read_movements(inp, from_, include)]
     _write_movements(items, out, _FORMAT_EXT[out_fmt])
@@ -374,7 +339,13 @@ def _run_isolated(fn: Callable[[], None]) -> str | None:
 def _convert_file(task: tuple[str, str, str | None, list[str] | None]) -> tuple[str, str | None]:
     """Worker: convert one (input, output, format, include paths) task."""
     src, dst, fmt, include = task
-    return src, _run_isolated(lambda: write_score(read_score(src, include=include), dst, fmt))
+
+    def _run() -> None:
+        out_fmt = _output_format(dst, fmt)
+        items = [render(s, out_fmt) for s in _read_movements(src, None, include)]
+        _write_movements(items, dst, _FORMAT_EXT[out_fmt])
+
+    return src, _run_isolated(_run)
 
 
 def _map_parallel(fn: Callable[[Any], Any], tasks: list[Any], jobs: int) -> list[Any]:
@@ -400,6 +371,8 @@ def _run_batch(
         # Without --format, LilyPond becomes MusicXML and everything else LilyPond.
         ext = _FORMAT_EXT[fmt] if fmt else (".xml" if _EXT_FORMAT[file.suffix.lower()] == "ly" else ".ly")
         out = (output_dir / file.relative_to(input_dir)).with_suffix(ext)
+        if out.resolve() == file.resolve():
+            clashes.append(f"{file} would overwrite itself")
         if out in writes:
             clashes.append(f"{writes[out]} and {file} would both write {out}")
         writes[out] = file
@@ -452,15 +425,15 @@ def transpose(
     _transform(input, output, format, from_, apply, include_path)
 
 
-_AXIS = re.compile(r"^\s*([a-gA-G])([sf#]*)\s*(-?\d+)\s*$")
+_AXIS = re.compile(r"^\s*([a-gA-G])([sSfFb#]*)\s*(-?\d+)\s*$")
 
 
 def parse_axis(text: str) -> tuple[str, int, int]:
-    """``c4``, ``fs3``, ``bf5``, ``c#4`` → (step, alter, octave). ``s``/``#``
-    raise, ``f`` lowers, and may repeat."""
+    """``c4``, ``fs3``, ``bf5``, ``Bb4``, ``c#4`` → (step, alter, octave). ``s``/``#``
+    raise, ``f``/``b`` lower, and may repeat."""
     m = _AXIS.match(text)
     if not m:
-        raise CliError(f"invalid axis pitch {text!r}: expected a note letter, accidentals and an octave (e.g. c4, fs3)")
+        raise CliError(f"invalid axis pitch {text!r}: expected a note letter, accidentals and an octave (e.g. c4, fs3, Bb4)")
     step, accidentals, octave = m.groups()
     alter = sum(1 if c in "s#" else -1 for c in accidentals.lower())
     return step.upper(), alter, int(octave)
@@ -532,14 +505,9 @@ def rel2abs(input: Input, output: Output, include_path: IncludeOpt = None) -> No
 # ---------------------------------------------------------------------------
 
 
-def _pitches(score: lytk.Score) -> list[int]:
-    """Every sounding pitch (grace notes and chord members included), sorted."""
-    return sorted(n.midi for part in score.iter_parts() for n in part.notes)
-
-
 def _sounding(score: lytk.Score) -> list[tuple[int, int, int]]:
     """Every note as played: (onset, duration, sounding pitch), sorted."""
-    rows = lytk.to_note_array(score.to_music_document())[:, :3].tolist()
+    rows = lytk.to_note_array(score)[:, :3].tolist()
     return sorted(tuple(r) for r in rows)
 
 
@@ -549,12 +517,13 @@ def _json(data: Any) -> None:
 
 @_command()
 def info(
-    input: Annotated[str, typer.Argument(help="Input file.", show_default=False)],
+    input: Input,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable JSON.")] = False,
+    from_: FromOpt = None,
     include_path: IncludeOpt = None,
 ) -> None:
     """Show a score's metadata, counts and parts (``lytk.info``)."""
-    data = lytk.info(read_score(input, include=include_path))
+    data = lytk.info(read_score(input, from_, include=include_path))
     if as_json:
         _json(data)
         return
@@ -638,9 +607,14 @@ def bundle(
     out_dir = Path(output)
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = "score" if input == "-" else Path(input).stem
+    seen_paths: set[Path] = set()
     for i, part in enumerate(parts, start=1):
         single = lytk.Score.from_dict({**whole, "children": [{"Part": part}]})
-        path = out_dir / f"{stem}_{_part_label(part, i)}{_FORMAT_EXT[format.value]}"
+        label = _part_label(part, i)
+        path = out_dir / f"{stem}_{label}{_FORMAT_EXT[format.value]}"
+        if path in seen_paths:
+            path = out_dir / f"{stem}_{label}_{i:02d}{_FORMAT_EXT[format.value]}"
+        seen_paths.add(path)
         write_score(single, str(path), format)
         _note(f"Wrote part {i} → {path}")
 
@@ -661,8 +635,8 @@ def diff(
     Exits with status 1 when they differ, so it can gate a pipeline.
     """
     sa, sb = read_score(a, from_, include_path), read_score(b, from_, include_path)
-    pa, pb = _pitches(sa), _pitches(sb)
     na, nb = _sounding(sa), _sounding(sb)
+    pa, pb = sorted(r[2] for r in na), sorted(r[2] for r in nb)
     parts_a, parts_b = sa.num_parts, sb.num_parts
     same_pitches = pa == pb
     same_notes = na == nb
@@ -706,7 +680,10 @@ def _do_job(job: dict[str, Any]) -> None:
     if job.get("interval") is not None:
         score = lytk.transpose_interval(score, str(job["interval"]))
     elif job.get("transpose") is not None:
-        score = lytk.transpose(score, int(job["transpose"]))
+        val = job["transpose"]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise CliError(f"invalid transpose value: {val!r} (expected an integer)")
+        score = lytk.transpose(score, val)
     out = Path(job["output"])
     out.parent.mkdir(parents=True, exist_ok=True)
     write_score(score, str(out), _job_format(job.get("format")))
@@ -781,6 +758,7 @@ def check(
         typer.Option("--semantic", help="Read the files too, and report what the reader drops or cannot represent."),
     ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Write the diagnostics as a JSON list.")] = False,
+    include_path: IncludeOpt = None,
 ) -> None:
     """Report the syntax errors of LilyPond files (and, with --semantic, what a
     reading reports), one per line as FILE:LINE:COLUMN: SEVERITY: MESSAGE [CODE].
@@ -789,8 +767,19 @@ def check(
     """
     found = []
     for name in files:
-        text = sys.stdin.buffer.read().decode("utf-8") if name == "-" else Path(name).read_text(encoding="utf-8")
-        found += [(name, d) for d in lytk.check_lilypond(text, semantic=semantic)]
+        if name == "-":
+            text = sys.stdin.buffer.read().decode("utf-8")
+            base_dir = None
+        else:
+            p = Path(name)
+            text = p.read_text(encoding="utf-8")
+            base_dir = str(p.parent) if include_path is not None else None
+        found += [
+            (name, d)
+            for d in lytk.check_lilypond(
+                text, semantic=semantic, base_dir=base_dir, include_paths=include_path
+            )
+        ]
     if as_json:
         keys = ("severity", "code", "message", "line", "column", "start", "end")
         rows = [{"file": name, **{k: getattr(d, k) for k in keys}} for name, d in found]

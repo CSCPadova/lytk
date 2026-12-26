@@ -51,7 +51,6 @@ use crate::diagnostics::{tidy, Diagnostic, Severity};
 use crate::ir::harmony::FiguredBass;
 use crate::ir::language::PitchLanguage;
 use crate::ir::measure::{ClefSign, KeyMode};
-use crate::ir::music::MusicDocument;
 use crate::ir::pitch::{Pitch, PitchStep};
 use crate::ir::score::{Score, ScoreChild};
 use crate::ir::Part;
@@ -354,10 +353,20 @@ impl LyToIrAdapter {
     /// [`check`], following includes when the adapter does: an included
     /// file that cannot be read is an `Err`.
     pub fn check_str(&self, text: &str, semantic: bool) -> Result<Vec<Diagnostic>> {
+        self.check_text(text, None, semantic)
+    }
+
+    /// Like [`check_str`], resolving relative includes against `base_dir`.
+    pub fn check_text(
+        &self,
+        text: &str,
+        base_dir: Option<&Path>,
+        semantic: bool,
+    ) -> Result<Vec<Diagnostic>> {
         let Some(paths) = &self.include_paths else {
             return Ok(check(text, semantic));
         };
-        let (flat, map) = match flatten_mapped(text, None, &flatten_opts(paths)) {
+        let (flat, map) = match flatten_mapped(text, base_dir, &flatten_opts(paths)) {
             Ok(flattened) => flattened,
             Err(e @ FlattenError::Io { .. }) => return Err(flatten_err(e)),
             Err(e) => return Ok(vec![too_large(e.to_string())]),
@@ -602,17 +611,5 @@ impl ToIrAdapter for LyToIrAdapter {
 
     fn convert_str(&self, text: &str) -> Result<Score> {
         self.parse_source(text)
-    }
-}
-
-impl super::ToMusicAdapter for LyToIrAdapter {
-    fn convert_file_to_music(&self, path: &Path) -> Result<MusicDocument> {
-        let score = self.convert_file(path)?;
-        Ok(crate::ir::lift::lift_to_music(&score))
-    }
-
-    fn convert_str_to_music(&self, text: &str) -> Result<MusicDocument> {
-        let score = self.convert_str(text)?;
-        Ok(crate::ir::lift::lift_to_music(&score))
     }
 }

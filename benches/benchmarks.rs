@@ -18,7 +18,7 @@ use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
 use _core::adapters::ly_to_ir::LyToIrAdapter;
 use _core::adapters::midi_to_ir::MidiToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::language::PitchLanguage;
 use _core::ir::pitch::{Pitch, PitchStep};
 use _core::ir::Score;
@@ -255,15 +255,14 @@ fn bench_abc(c: &mut Criterion) {
     let score = LyToIrAdapter::new()
         .convert_file(Path::new(LY_CHOPIN))
         .unwrap();
-    let doc = _core::ir::lift::lift_to_music(&score);
     group.bench_function("to_abc/chopin_n", |b| {
         let adapter = IrToAbcAdapter::new();
-        b.iter(|| adapter.convert_music(black_box(&doc)).unwrap());
+        b.iter(|| adapter.convert(black_box(&score)).unwrap());
     });
-    let abc = IrToAbcAdapter::new().convert_music(&doc).unwrap();
+    let abc = IrToAbcAdapter::new().convert(&score).unwrap();
     group.bench_function("from_abc/chopin_n", |b| {
         let adapter = AbcToIrAdapter::new();
-        b.iter(|| adapter.convert_str_to_music(black_box(&abc)).unwrap());
+        b.iter(|| adapter.convert_str(black_box(&abc)).unwrap());
     });
     group.finish();
 }

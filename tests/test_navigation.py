@@ -79,3 +79,42 @@ class TestNavigation:
         bottom = sorted(n.midi for n in parts[1].notes)
         assert top == [60, 62, 64, 65]
         assert bottom == [48, 50, 52, 53]
+
+    def test_pitch_equality_hash_and_microtones(self):
+        s = lytk.from_lilypond_string("{ cih'4 c'4 cih'4 }")
+        notes = s.iter_parts()[0].notes
+        p0, p1, p2 = notes[0].pitch, notes[1].pitch, notes[2].pitch
+        assert p0 == p2 and p0 != p1
+        assert len({p0, p1, p2}) == 2
+        assert p0.alter == 0.5
+        assert p0.alter_fraction == (1, 2)
+        assert p1.alter == 0.0
+        assert p1.alter_fraction == (0, 1)
+
+    def test_note_and_measure_rich_properties(self):
+        s = lytk.from_lilypond_string(
+            r"<< \new ChordNames \chordmode { c1 } \new Staff { \clef treble \repeat volta 2 { \acciaccatura d'8 c'8[( \trill e'8)] \fermata \tuplet 3/2 { f'8-1 g'8 a'8 } } } >>"
+        )
+        part = s.iter_parts()[0]
+        m = part.measures[0]
+        assert m.clefs[1] == ("G", 2, 0)
+        assert len(m.harmonies) == 1 and m.harmonies[0]["root"] == ("C", 0)
+        assert m.left_barline is not None and m.left_barline["repeat"] == "forward"
+        assert m.right_barline is not None and m.right_barline["repeat"] == "backward"
+
+        notes = m.notes
+        # First note is acciaccatura (slashed grace)
+        assert notes[0].is_grace and notes[0].grace_slash
+        # Second note starts a slur and has a trill + beam
+        assert notes[1].slurs and notes[1].slurs[0][0] == "start"
+        assert "trill-mark" in notes[1].ornaments
+        assert notes[1].beams
+        # Third note stops the slur and has a fermata
+        assert notes[2].fermata == "normal"
+        # Fourth note is in a 3:2 tuplet and has fingering 1
+        assert notes[3].tuplet == (3, 2)
+        assert any("1" in t for t in notes[3].technicals)
+        # Value equality on navigation wrappers
+        assert part == s.iter_parts()[0]
+        assert m == part.measures[0]
+        assert notes[0] == m.notes[0]

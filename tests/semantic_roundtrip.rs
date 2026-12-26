@@ -11,7 +11,7 @@ use _core::adapters::ir_to_ly::IrToLyAdapter;
 use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
 use _core::adapters::ly_to_ir::LyToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 
 mod common;
 use common::{pitch_multiset, signature};
@@ -20,14 +20,9 @@ use common::{pitch_multiset, signature};
 // Conversion shortcuts
 // ---------------------------------------------------------------------------
 
-/// LilyPond → LilyPond via the Music-tree path (the path the CLI uses for LY→LY).
+/// LilyPond → LilyPond round-trip via Score.
 fn ly_to_ly_music(src: &str) -> String {
-    let doc = LyToIrAdapter::new()
-        .convert_str_to_music(src)
-        .expect("LY → Music");
-    IrToLyAdapter::new()
-        .convert_music(&doc)
-        .expect("Music → LY")
+    ly_to_ly_score(src)
 }
 
 /// LilyPond → LilyPond via the Score path.

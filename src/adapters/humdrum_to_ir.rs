@@ -1,33 +1,34 @@
 //! Humdrum (`**kern`) → IR adapter.
 //!
-//! Parses a Humdrum file's `**kern` spines into a Layer-1 [`MusicDocument`].
-//! Each kern spine becomes one Staff context (spines are ordered low→high in
-//! kern, so they are reversed into top-down part order). Supported subset:
-//! pitches (letter runs + `#`/`-`/`n` accidentals), recip durations including
-//! dots and rational `N%M` values, rests, chords, ties (`[` `_` `]`), slurs,
-//! grace notes (`q`/`Q`), fermatas, barlines (incl. repeats), and the tandem
-//! interpretations `*clef…`, `*k[…]`, `*X:` (mode), `*M n/d`, `*MM n`, `*I"…`.
+//! Parses a Humdrum file's `**kern` spines directly into an IR [`Score`] via
+//! [`Timeline`](crate::ir::timeline::Timeline). Each kern spine becomes one
+//! Part (spines are ordered low→high in kern, so they are reversed into
+//! top-down part order). Supported subset: pitches (letter runs + `#`/`-`/`n`
+//! accidentals), recip durations including dots, longa/maxima and rational
+//! `N%M` values, rests, chords, ties (`[` `_` `]`), slurs, beams (`L`/`J`),
+//! grace notes (`q`/`Q`), fermatas, barlines (incl. repeats), `**text`/`**silbe`
+//! lyrics, and tandem interpretations `*clef…`, `*k[…]`, `*X:` (mode), `*M n/d`,
+//! `*MM n`, `*ITrd…`, `*I"…`.
 //!
 //! Not supported (clear error, no silent loss): spine rearrangement
-//! (`*^`, `*v`, `*x`). Non-kern spines (`**dynam`, `**text`, …) are skipped.
-//! Beam marks (`L`/`J`) and unmapped ornament characters are ignored.
+//! (`*^`, `*v`, `*x`).
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::ir::annotation::Annotation;
 use crate::ir::articulation::{
-    Articulation, ArticulationType, Fermata, FermataShape, LyricSyllable, Placement, SyllabicType,
+    Articulation, ArticulationType, BeamEvent, BeamValue, Fermata, FermataShape, LyricSyllable,
+    Placement, SlurEvent, StartStop, SyllabicType, TieEvent,
 };
-use crate::ir::direction::{Barline, BarlineType, RepeatDirection, TempoDirection};
-use crate::ir::duration::{Duration, Frac};
+use crate::ir::direction::{Barline, BarlineType, Direction, RepeatDirection, TempoDirection};
+use crate::ir::duration::{Duration, Frac, NoteType};
 use crate::ir::measure::{Clef, ClefSign, KeyMode, KeySignature, TimeSignature};
-use crate::ir::music::{ContextType, Music, MusicDocument};
+use crate::ir::note::{Chord, Note, Rest, VoiceElement};
 use crate::ir::pitch::{Alter, Pitch, PitchStep};
-use crate::ir::score::ScoreMetadata;
+use crate::ir::score::{Score, ScoreMetadata};
+use crate::ir::timeline::{assemble_staves, Event, Timeline};
 
-use super::{AdapterError, Result, ToIrAdapter, ToMusicAdapter};
-use crate::ir::duration::NoteType;
+use super::{AdapterError, Result, ToIrAdapter};
 
 /// Adapter that reads Humdrum `**kern`.
 #[derive(Default)]
@@ -39,29 +40,17 @@ impl HumdrumToIrAdapter {
     }
 }
 
-impl ToMusicAdapter for HumdrumToIrAdapter {
-    fn convert_file_to_music(&self, path: &Path) -> Result<MusicDocument> {
+impl ToIrAdapter for HumdrumToIrAdapter {
+    fn convert_file(&self, path: &Path) -> Result<Score> {
         // Older kern corpora (e.g. Palestrina) are Latin-1.
         let text = super::decode_text_bytes(std::fs::read(path)?);
-        self.convert_str_to_music(&text)
+        self.convert_str(&text)
     }
 
-    fn convert_str_to_music(&self, text: &str) -> Result<MusicDocument> {
-        let doc = parse_kern(text)?;
-        super::check_music_length(&doc.music)?;
-        Ok(doc)
-    }
-}
-
-impl ToIrAdapter for HumdrumToIrAdapter {
-    fn convert_file(&self, path: &Path) -> Result<crate::ir::Score> {
-        let doc = self.convert_file_to_music(path)?;
-        Ok(crate::ir::lower::lower_to_score(&doc))
-    }
-
-    fn convert_str(&self, text: &str) -> Result<crate::ir::Score> {
-        let doc = self.convert_str_to_music(text)?;
-        Ok(crate::ir::lower::lower_to_score(&doc))
+    fn convert_str(&self, text: &str) -> Result<Score> {
+        let score = parse_kern(text)?;
+        super::check_score_length(&score)?;
+        Ok(score)
     }
 }
 
@@ -69,25 +58,59 @@ impl ToIrAdapter for HumdrumToIrAdapter {
 // Parsing
 // ---------------------------------------------------------------------------
 
-/// One kern spine being accumulated.
+/// One kern spine being accumulated into a positioned [`Timeline`].
 struct Spine {
     name: Option<String>,
-    events: Vec<Music>,
+    tl: Timeline,
+    pos: Frac,
     /// Beams open (`L` opens one level, `J` closes one).
     beams: usize,
+    /// Whether any event or element was pushed.
+    has_content: bool,
+    /// First declared bar length on this spine.
+    first_bar_len: Option<Frac>,
 }
 
-fn parse_kern(text: &str) -> Result<MusicDocument> {
+impl Spine {
+    fn new() -> Self {
+        Self {
+            name: None,
+            tl: Timeline::default(),
+            pos: Frac::from_integer(0),
+            beams: 0,
+            has_content: false,
+            first_bar_len: None,
+        }
+    }
+
+    fn push_event(&mut self, ev: Event) {
+        self.tl.add(self.pos, ev);
+        self.has_content = true;
+    }
+
+    fn push_element(&mut self, elem: VoiceElement) {
+        let len = elem.metric_duration();
+        self.tl.lanes.entry(1).or_default().push((self.pos, elem));
+        self.pos += len;
+        self.has_content = true;
+    }
+
+    fn last_lead_note_mut(&mut self) -> Option<&mut Note> {
+        let last = self.tl.lanes.get_mut(&1)?.last_mut()?;
+        match &mut last.1 {
+            VoiceElement::Note(n) => Some(n),
+            VoiceElement::Chord(c) => c.notes.first_mut(),
+            VoiceElement::Rest(_) => None,
+        }
+    }
+}
+
+fn parse_kern(text: &str) -> Result<Score> {
     let mut metadata = ScoreMetadata::default();
-    // Column index (in the tab-separated rows) → kern spine accumulator.
-    // `None` for non-kern spines we skip.
     let mut spines: Vec<Option<Spine>> = Vec::new();
     let mut started = false;
-    // Anacrusis detection: the longest kern spine's music before the first
-    // barline (one voice may end early), and the first declared bar length.
     let mut lead: Vec<Frac> = Vec::new();
     let mut saw_barline = false;
-    let mut bar_len: Option<Frac> = None;
     let mut beamed = false;
     // `**text`/`**silbe` columns: (kern column on their left, verse).
     let mut text_spines: Vec<Option<(usize, u8)>> = Vec::new();
@@ -101,7 +124,6 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
         if let Some(rest) = line.strip_prefix("!!!") {
             if let Some((key, value)) = rest.split_once(':') {
                 let value = value.trim().to_string();
-                // Keys may carry qualifiers like `OTL@@DE`.
                 match key.split('@').next().unwrap_or("") {
                     "COM" if metadata.composer.is_none() => metadata.composer = Some(value),
                     "OTL" if metadata.title.is_none() => metadata.title = Some(value),
@@ -116,7 +138,6 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
 
         let tokens: Vec<&str> = line.split('\t').collect();
 
-        // Local comment row.
         if tokens.first().is_some_and(|t| t.starts_with('!')) {
             continue;
         }
@@ -124,10 +145,7 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
         // Interpretation row.
         if tokens.first().is_some_and(|t| t.starts_with('*')) {
             if !started {
-                // Exclusive interpretation row establishes the spines.
                 if tokens.iter().any(|t| t.starts_with("**")) {
-                    // A text spine sings the kern spine on its left, a verse
-                    // per text spine.
                     let mut verses: HashMap<usize, u8> = HashMap::new();
                     for (i, t) in tokens.iter().enumerate() {
                         let kern = tokens[..i].iter().rposition(|k| *k == "**kern");
@@ -142,11 +160,7 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
                     }
                     for t in &tokens {
                         spines.push(if *t == "**kern" {
-                            Some(Spine {
-                                name: None,
-                                events: Vec::new(),
-                                beams: 0,
-                            })
+                            Some(Spine::new())
                         } else {
                             None
                         });
@@ -154,7 +168,7 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
                     started = true;
                     continue;
                 }
-                continue; // stray interpretation before **kern — ignore
+                continue;
             }
             for (i, t) in tokens.iter().enumerate() {
                 if matches!(*t, "*^" | "*v" | "*x") {
@@ -171,14 +185,13 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
         }
 
         if !started {
-            continue; // data before **kern header — ignore
+            continue;
         }
 
         // Barline row.
         if tokens.first().is_some_and(|t| t.starts_with('=')) {
             saw_barline = true;
             let bar = parse_barline(tokens[0]);
-            // `:|!|:` ends one repeat and starts the next.
             let restart = (bar.repeat_direction == Some(RepeatDirection::Backward)
                 && tokens[0].contains("|:"))
             .then(|| Barline {
@@ -187,8 +200,11 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
                 ..Default::default()
             });
             for spine in spines.iter_mut().flatten() {
-                spine.events.push(Music::Barline(bar.clone()));
-                spine.events.extend(restart.clone().map(Music::Barline));
+                spine.tl.add_barline(spine.pos, &bar);
+                if let Some(ref r) = restart {
+                    spine.tl.add_barline(spine.pos, r);
+                }
+                spine.has_content = true;
             }
             continue;
         }
@@ -204,26 +220,44 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
             if *t == "." || t.is_empty() {
                 continue;
             }
-            if let Some(mut event) = parse_data_token(t) {
+            if let Some(mut elem) = parse_data_token(t) {
                 if !saw_barline {
-                    lead[i] += event_whole_notes(&event);
+                    lead[i] += elem.metric_duration();
                 }
-                // Beams: the outermost `L` begins a group, the `J` that
-                // closes the last level ends it (on a chord's first note).
-                let first = t.split_whitespace().next().unwrap_or("");
-                let (opens, closes) = (first.matches('L').count(), first.matches('J').count());
+                // Beams: count `L`/`J` across the token (chords may place them
+                // on the first or last subtoken).
+                let (opens, closes) = (
+                    t.split_whitespace()
+                        .map(|s| s.matches('L').count())
+                        .max()
+                        .unwrap_or(0),
+                    t.split_whitespace()
+                        .map(|s| s.matches('J').count())
+                        .max()
+                        .unwrap_or(0),
+                );
                 beamed |= opens + closes > 0;
                 let before = spine.beams;
                 spine.beams = (before + opens).saturating_sub(closes);
-                if let Some(a) = lead_annotations(&mut event) {
+                if let Some(lead_note) = match &mut elem {
+                    VoiceElement::Note(n) => Some(n.as_mut()),
+                    VoiceElement::Chord(c) => c.notes.first_mut(),
+                    VoiceElement::Rest(_) => None,
+                } {
                     if before == 0 && opens > 0 {
-                        a.push(Annotation::BeamStart);
+                        lead_note.beams.push(BeamEvent {
+                            beam_type: BeamValue::Begin,
+                            number: 1,
+                        });
                     }
                     if before > 0 && spine.beams == 0 {
-                        a.push(Annotation::BeamStop);
+                        lead_note.beams.push(BeamEvent {
+                            beam_type: BeamValue::End,
+                            number: 1,
+                        });
                     }
                 }
-                spine.events.push(event);
+                spine.push_element(elem);
             }
         }
         // Syllables on the notes their kern spine has on this row.
@@ -237,35 +271,34 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
             let Some(Some(spine)) = spines.get_mut(*k) else {
                 continue;
             };
-            if let Some(a) = spine.events.last_mut().and_then(lead_annotations) {
-                a.push(Annotation::Lyric(text_syllable(t, *verse)));
+            if let Some(lead_note) = spine.last_lead_note_mut() {
+                lead_note.lyrics.push(text_syllable(t, *verse));
             }
         }
     }
+
     // A file that beams decides every note's beaming.
     if beamed {
-        for e in spines.iter_mut().flatten().flat_map(|s| &mut s.events) {
-            if let Some(a) = lead_annotations(e) {
-                a.push(Annotation::NoAutoBeam);
+        for spine in spines.iter_mut().flatten() {
+            for elems in spine.tl.lanes.values_mut() {
+                for (_, e) in elems {
+                    match e {
+                        VoiceElement::Note(n) => n.no_auto_beam = true,
+                        VoiceElement::Chord(c) => {
+                            if let Some(n) = c.notes.first_mut() {
+                                n.no_auto_beam = true;
+                            }
+                        }
+                        VoiceElement::Rest(_) => {}
+                    }
+                }
             }
         }
     }
 
     // Anacrusis: content before the first barline shorter than a full bar.
     if saw_barline {
-        if bar_len.is_none() {
-            bar_len = spines
-                .iter()
-                .flatten()
-                .flat_map(|s| &s.events)
-                .find_map(|e| {
-                    if let Music::TimeSignature(ts) = e {
-                        Some(ts.beats_fraction())
-                    } else {
-                        None
-                    }
-                });
-        }
+        let bar_len = spines.iter().flatten().find_map(|s| s.first_bar_len);
         let lead_dur = lead
             .into_iter()
             .max()
@@ -277,11 +310,11 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
         }
     }
 
-    let mut staves: Vec<Music> = spines
+    let mut staves: Vec<(Option<String>, Timeline)> = spines
         .into_iter()
         .flatten()
-        .filter(|s| !s.events.is_empty())
-        .map(|s| Music::Sequential(s.events).in_context(ContextType::Staff, s.name))
+        .filter(|s| s.has_content)
+        .map(|s| (s.name, s.tl))
         .collect();
     if staves.is_empty() {
         return Err(AdapterError::Parse(
@@ -290,24 +323,8 @@ fn parse_kern(text: &str) -> Result<MusicDocument> {
     }
     // Kern orders spines low→high (bass leftmost); scores read top-down.
     staves.reverse();
-    let music = if staves.len() == 1 {
-        staves.pop().unwrap()
-    } else {
-        Music::Simultaneous(staves)
-    };
-    let mut doc = MusicDocument::new(music);
-    doc.metadata = metadata;
-    Ok(doc)
-}
 
-/// Metrical length of a parsed event, in whole notes (graces count zero).
-fn event_whole_notes(event: &Music) -> Frac {
-    match event {
-        Music::Note { duration, .. } => duration.actual_duration(),
-        Music::Chord { duration, .. } => duration.actual_duration(),
-        Music::Rest { duration, .. } | Music::Skip { duration } => duration.actual_duration(),
-        _ => Frac::from_integer(0),
-    }
+    Ok(assemble_staves(staves, metadata))
 }
 
 /// Apply a tandem interpretation token to a spine.
@@ -315,7 +332,6 @@ fn parse_interpretation(t: &str, spine: &mut Spine) {
     if let Some(name) = t.strip_prefix("*I\"") {
         spine.name = Some(name.trim().to_string());
     } else if let Some(tr) = t.strip_prefix("*ITrd") {
-        // `*ITrd-1c-2`: the spine sounds 1 step, 2 semitones below.
         let parsed = tr.split_once('c').and_then(|(d, c)| {
             let d: i32 = d.parse().ok()?;
             let c: i32 = c.parse().ok()?;
@@ -326,44 +342,58 @@ fn parse_interpretation(t: &str, spine: &mut Spine) {
                 octave_change: i8::try_from(o).ok()?,
             })
         });
-        spine.events.extend(parsed.map(Music::Transposition));
+        if let Some(tr) = parsed {
+            spine.push_event(Event::Transpose(tr));
+        }
     } else if let Some(clef) = t.strip_prefix("*clef") {
         if let Some(c) = parse_clef(clef) {
-            spine.events.push(Music::Clef(c));
+            spine.push_event(Event::Clef(1, c));
         }
     } else if let Some(inner) = t.strip_prefix("*k[").and_then(|r| r.strip_suffix(']')) {
-        spine.events.push(Music::KeySignature(KeySignature {
+        spine.push_event(Event::Key(KeySignature {
             fifths: key_sig_fifths(inner),
             mode: KeyMode::Major,
         }));
     } else if let Some(meter) = t.strip_prefix("*M") {
-        if let Some(bpm) = meter.strip_prefix('M').and_then(|n| n.parse::<f64>().ok()) {
-            // *MM<n> — metronome marking.
-            spine.events.push(Music::Tempo(TempoDirection {
-                text: None,
-                beat_unit: Some(NoteType::Quarter),
-                per_minute: Some(bpm),
-                dots: 0,
-                placement: Placement::Above,
+        if let Some(bpm) = meter
+            .strip_prefix('M')
+            .and_then(|n| n.parse::<f64>().ok())
+            .filter(|b| b.is_finite() && *b > 0.0)
+        {
+            spine.push_event(Event::direction(Direction {
+                tempo: Some(TempoDirection {
+                    text: None,
+                    beat_unit: Some(NoteType::Quarter),
+                    per_minute: Some(bpm),
+                    dots: 0,
+                    placement: Placement::Above,
+                }),
+                ..Direction::default()
             }));
         } else if let Some((n, d)) = meter.split_once('/') {
             if let (false, Ok(dv)) = (n.is_empty(), d.parse::<u8>()) {
-                spine.events.push(Music::TimeSignature(TimeSignature {
-                    beats: n.to_string(),
-                    beat_type: dv,
-                    symbol: None,
-                }));
+                if dv > 0 {
+                    let ts = TimeSignature {
+                        beats: n.to_string(),
+                        beat_type: dv,
+                        symbol: None,
+                    };
+                    if spine.first_bar_len.is_none() {
+                        spine.first_bar_len = Some(ts.beats_fraction());
+                    }
+                    spine.push_event(Event::Time(ts));
+                }
             }
         }
     } else if t.len() > 2 && t.ends_with(':') {
-        // Key designation `*G:` / `*g:` — mode for the latest key signature.
         let tonic = &t[1..t.len() - 1];
         let minor = tonic.chars().next().is_some_and(|c| c.is_ascii_lowercase());
-        if let Some(Music::KeySignature(k)) = spine
+        if let Some((_, Event::Key(k))) = spine
+            .tl
             .events
             .iter_mut()
             .rev()
-            .find(|e| matches!(e, Music::KeySignature(_)))
+            .find(|(_, e)| matches!(e, Event::Key(_)))
         {
             k.mode = if minor {
                 KeyMode::Minor
@@ -409,8 +439,8 @@ fn parse_clef(s: &str) -> Option<Clef> {
 
 /// `f#c#` → 2, `b-e-` → -2, `` → 0.
 fn key_sig_fifths(inner: &str) -> i8 {
-    let sharps = inner.matches('#').count() as i8;
-    let flats = inner.matches('-').count() as i8;
+    let sharps = inner.matches('#').count().min(7) as i8;
+    let flats = inner.matches('-').count().min(7) as i8;
     if flats > 0 {
         -flats
     } else {
@@ -437,23 +467,17 @@ fn parse_barline(t: &str) -> Barline {
     }
 }
 
-/// Characters carrying per-note/token meaning we map; everything else
-/// (beams `L`/`J`, editorial marks, unmapped ornaments) is ignored.
 struct TokenFlags {
     tie_start: bool,
     tie_stop: bool,
     slur_start: bool,
     slur_stop: bool,
     fermata: bool,
-    grace: Option<bool>, // Some(slash?)
-    /// `y`: an invisible token (an invisible rest is a spacer).
+    grace: Option<bool>,
     hidden: bool,
-    /// Articulations, by MusicXML name.
     articulations: Vec<ArticulationType>,
 }
 
-/// A `**text` token: `Hal-` begins a word, `-le-` goes on with it, `-lu`
-/// ends it.
 fn text_syllable(token: &str, verse: u8) -> LyricSyllable {
     let (continues, rest) = match token.strip_prefix('-') {
         Some(r) if !r.is_empty() => (true, r),
@@ -476,19 +500,52 @@ fn text_syllable(token: &str, verse: u8) -> LyricSyllable {
     }
 }
 
-/// The annotations a note's beams go on: a note's, a chord's first note's
-/// (a grace's too).
-fn lead_annotations(m: &mut Music) -> Option<&mut Vec<Annotation>> {
-    match m {
-        Music::Note { annotations, .. } => Some(annotations),
-        Music::Chord { pitches, .. } => pitches.first_mut().map(|(_, a)| a),
-        Music::Grace { content, .. } => lead_annotations(content),
-        _ => None,
+fn build_note(pitch: Pitch, dur: Duration, flags: &TokenFlags, grace: Option<bool>) -> Note {
+    let mut n = Note::new(pitch, dur);
+    if let Some(slash) = grace {
+        n.is_grace = true;
+        n.grace_slash = slash;
     }
+    if flags.tie_stop {
+        n.ties.push(TieEvent {
+            tie_type: StartStop::Stop,
+        });
+    }
+    if flags.tie_start {
+        n.ties.push(TieEvent {
+            tie_type: StartStop::Start,
+        });
+    }
+    if flags.slur_start {
+        n.slurs.push(SlurEvent {
+            slur_type: StartStop::Start,
+            number: 1,
+            placement: Placement::Unspecified,
+        });
+    }
+    if flags.slur_stop {
+        n.slurs.push(SlurEvent {
+            slur_type: StartStop::Stop,
+            number: 1,
+            placement: Placement::Unspecified,
+        });
+    }
+    for name in &flags.articulations {
+        n.articulations.push(Articulation {
+            name: name.clone(),
+            placement: Placement::Unspecified,
+        });
+    }
+    if flags.fermata {
+        n.fermata = Some(Fermata {
+            shape: FermataShape::Normal,
+            inverted: false,
+        });
+    }
+    n
 }
 
-fn parse_data_token(token: &str) -> Option<Music> {
-    // A chord is space-separated subtokens sharing one time slot.
+fn parse_data_token(token: &str) -> Option<VoiceElement> {
     let subtokens: Vec<&str> = token.split_whitespace().collect();
     if subtokens.is_empty() {
         return None;
@@ -507,74 +564,28 @@ fn parse_data_token(token: &str) -> Option<Music> {
     }
 
     if notes.is_empty() {
-        return Some(match rest? {
-            (duration, true) => Music::Skip { duration },
-            (duration, false) => Music::Rest {
-                duration,
-                is_measure_rest: false,
-            },
-        });
+        let (duration, hidden) = rest?;
+        let mut r = Rest::new(duration);
+        r.is_spacer = hidden;
+        return Some(VoiceElement::Rest(r));
     }
 
-    let annotations = |f: &TokenFlags| {
-        let mut a = Vec::new();
-        if f.tie_stop {
-            a.push(Annotation::TieStop);
-        }
-        if f.tie_start {
-            a.push(Annotation::TieStart);
-        }
-        if f.slur_start {
-            a.push(Annotation::SlurStart {
-                number: 1,
-                placement: Placement::Unspecified,
-            });
-        }
-        if f.slur_stop {
-            a.push(Annotation::SlurStop { number: 1 });
-        }
-        for name in &f.articulations {
-            a.push(Annotation::Articulation(Articulation {
-                name: name.clone(),
-                placement: Placement::Unspecified,
-            }));
-        }
-        if f.fermata {
-            a.push(Annotation::Fermata(Fermata {
-                shape: FermataShape::Normal,
-                inverted: false,
-            }));
-        }
-        a
-    };
-
     let grace = notes[0].2.grace;
-    let music = if notes.len() == 1 {
-        let (pitch, duration, flags) = &notes[0];
-        Music::Note {
-            pitch: *pitch,
-            duration: duration.clone(),
-            annotations: annotations(flags),
-        }
+    if notes.len() == 1 {
+        let (pitch, duration, flags) = notes.into_iter().next().unwrap();
+        Some(VoiceElement::Note(Box::new(build_note(
+            pitch, duration, &flags, grace,
+        ))))
     } else {
         let duration = notes[0].1.clone();
-        Music::Chord {
-            pitches: notes.iter().map(|(p, _, f)| (*p, annotations(f))).collect(),
-            duration,
-            annotations: Vec::new(),
-        }
-    };
-
-    Some(match grace {
-        Some(slash) => Music::Grace {
-            content: Box::new(music),
-            slash,
-        },
-        None => music,
-    })
+        let chord_notes: Vec<Note> = notes
+            .into_iter()
+            .map(|(p, _, f)| build_note(p, duration.clone(), &f, grace))
+            .collect();
+        Some(VoiceElement::Chord(Chord::new(duration, chord_notes)))
+    }
 }
 
-/// Split a kern subtoken into (duration, flags, pitch/rest body).
 fn split_subtoken(sub: &str) -> (Duration, TokenFlags, String) {
     let mut flags = TokenFlags {
         tie_start: false,
@@ -608,7 +619,6 @@ fn split_subtoken(sub: &str) -> (Duration, TokenFlags, String) {
             '\'' => flags.articulations.push(ArticulationType::Staccato),
             '`' => flags.articulations.push(ArticulationType::Staccatissimo),
             '~' => flags.articulations.push(ArticulationType::Tenuto),
-            // `^` an accent, `^^` a heavy one.
             '^' => match flags.articulations.last_mut() {
                 Some(a) if *a == ArticulationType::Accent => *a = ArticulationType::StrongAccent,
                 _ => flags.articulations.push(ArticulationType::Accent),
@@ -623,11 +633,11 @@ fn split_subtoken(sub: &str) -> (Duration, TokenFlags, String) {
             '%' => rational = Some((std::mem::take(&mut digits), String::new())),
             '.' => dots = dots.saturating_add(1),
             'a'..='g' | 'A'..='G' | '#' | '-' | 'n' | 'r' => body.push(c),
-            _ => {} // beams (L/J), ornaments, editorial marks — ignored
+            _ => {}
         }
     }
 
-    // Recip value X → duration 1/X whole notes. `0` = breve.
+    // Recip value X → duration 1/X whole notes. `0` = breve, `00` = longa, `000` = maxima.
     // ponytail: cap recip parts at 4 digits; kern never needs more.
     let dur = if let Some((num, den)) = rational {
         let n: i64 = num
@@ -642,12 +652,18 @@ fn split_subtoken(sub: &str) -> (Duration, TokenFlags, String) {
             .unwrap_or(1);
         duration_from_recip(Frac::new(n.max(1), d.max(1)), dots)
     } else if digits.is_empty() {
-        // No recip (bare grace or malformed): default to an eighth.
         duration_from_recip(Frac::from_integer(8), dots)
+    } else if digits == "000" {
+        let mut d = Duration::new(Frac::from_integer(8));
+        d.dots = dots;
+        d
+    } else if digits == "00" {
+        let mut d = Duration::new(Frac::from_integer(4));
+        d.dots = dots;
+        d
     } else {
         let n: i64 = digits.get(..4).unwrap_or(&digits).parse().unwrap_or(4);
         if n == 0 {
-            // breve
             let mut d = Duration::new(Frac::from_integer(2));
             d.dots = dots;
             d
@@ -659,9 +675,6 @@ fn split_subtoken(sub: &str) -> (Duration, TokenFlags, String) {
     (dur, flags, body)
 }
 
-/// Build a Duration from a recip value X (duration = 1/X whole notes),
-/// decomposing non-power-of-two X into a power-of-two base + tuplet ratio so
-/// downstream emitters see ordinary tuplets (recip 12 → eighth in a 3:2).
 fn duration_from_recip(recip: Frac, dots: u8) -> Duration {
     let mut dur = Duration::new(Frac::new(*recip.denom(), *recip.numer()));
     dur.dots = dots;
@@ -669,7 +682,7 @@ fn duration_from_recip(recip: Frac, dots: u8) -> Duration {
     if *base.numer() == 1 {
         let n = *base.denom();
         if n > 0 && (n as u64).count_ones() != 1 {
-            let p2 = 1i64 << (63 - n.leading_zeros()); // largest power of two ≤ n
+            let p2 = 1i64 << (63 - n.leading_zeros());
             let ratio = Frac::new(n, p2);
             let (actual, normal) = (*ratio.numer(), *ratio.denom());
             if (1..=u8::MAX as i64).contains(&actual) && (1..=u8::MAX as i64).contains(&normal) {
@@ -682,7 +695,6 @@ fn duration_from_recip(recip: Frac, dots: u8) -> Duration {
     dur
 }
 
-/// Kern pitch: letter run (`c`=C4, `cc`=C5, `C`=C3, `CC`=C2) + accidentals.
 fn parse_kern_pitch(body: &str) -> Option<Pitch> {
     let letters: Vec<char> = body
         .chars()
@@ -690,7 +702,7 @@ fn parse_kern_pitch(body: &str) -> Option<Pitch> {
         .collect();
     let first = *letters.first()?;
     if !letters.iter().all(|c| *c == first) {
-        return None; // mixed letters — not a pitch
+        return None;
     }
     let step = PitchStep::from_name(&first.to_ascii_uppercase().to_string())?;
     let count = letters.len() as i32;
@@ -711,44 +723,28 @@ fn parse_kern_pitch(body: &str) -> Option<Pitch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::note::VoiceElement;
 
-    fn parse(text: &str) -> MusicDocument {
-        HumdrumToIrAdapter::new()
-            .convert_str_to_music(text)
-            .unwrap()
+    fn parse(text: &str) -> Score {
+        HumdrumToIrAdapter::new().convert_str(text).unwrap()
     }
 
-    fn notes_of(doc: &MusicDocument) -> Vec<(PitchStep, i32, i32)> {
-        fn walk(m: &Music, out: &mut Vec<(PitchStep, i32, i32)>) {
-            match m {
-                Music::Note { pitch, .. } => {
-                    out.push((pitch.step, pitch.alter.to_integer(), pitch.octave))
-                }
-                Music::Chord { pitches, .. } => {
-                    for (p, _) in pitches {
-                        out.push((p.step, p.alter.to_integer(), p.octave));
-                    }
-                }
-                Music::Sequential(c) | Music::Simultaneous(c) => {
-                    c.iter().for_each(|m| walk(m, out))
-                }
-                Music::Context { content, .. }
-                | Music::Grace { content, .. }
-                | Music::Tuplet { content, .. } => walk(content, out),
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        walk(&doc.music, &mut out);
-        out
+    fn notes_of(score: &Score) -> Vec<(PitchStep, i32, i32)> {
+        score
+            .parts()
+            .iter()
+            .flat_map(|p| &p.measures)
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.elements)
+            .flat_map(|e| e.notes())
+            .map(|n| (n.pitch.step, n.pitch.alter.to_integer(), n.pitch.octave))
+            .collect()
     }
 
     #[test]
     fn pitches_octaves_accidentals() {
-        let doc = parse("**kern\n4c\n4cc\n4C\n4CC\n4f#\n4B-\n*-\n");
+        let score = parse("**kern\n4c\n4cc\n4C\n4CC\n4f#\n4B-\n*-\n");
         assert_eq!(
-            notes_of(&doc),
+            notes_of(&score),
             vec![
                 (PitchStep::C, 0, 4),
                 (PitchStep::C, 0, 5),
@@ -762,30 +758,54 @@ mod tests {
 
     #[test]
     fn durations_dots_and_triplets() {
-        let doc = parse("**kern\n2.d\n12e\n3%2f\n*-\n");
-        let mut durs = Vec::new();
-        fn walk(m: &Music, out: &mut Vec<Duration>) {
-            match m {
-                Music::Note { duration, .. } => out.push(duration.clone()),
-                Music::Sequential(c) => c.iter().for_each(|m| walk(m, out)),
-                Music::Context { content, .. } => walk(content, out),
-                _ => {}
-            }
-        }
-        walk(&doc.music, &mut durs);
+        let score = parse("**kern\n2.d\n12e\n3%2f\n*-\n");
+        let durs: Vec<Duration> = score.parts()[0]
+            .measures
+            .iter()
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.elements)
+            .filter_map(|e| match e {
+                VoiceElement::Note(n) => Some(n.duration.clone()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(durs[0].base, Frac::new(1, 2));
         assert_eq!(durs[0].dots, 1);
-        // recip 12 = eighth-note triplet
         assert_eq!(durs[1].base, Frac::new(1, 8));
         assert_eq!((durs[1].tuplet_actual, durs[1].tuplet_normal), (3, 2));
-        // rational recip 3%2 = 2/3 whole note
-        assert_eq!(durs[2].actual_duration(), Frac::new(2, 3));
+        // 3%2 = 2/3 whole note (may be tied across a barline, total is 2/3).
+        let f_total: Frac = durs[2..].iter().map(|d| d.actual_duration()).sum();
+        assert_eq!(f_total, Frac::new(2, 3));
+    }
+
+    #[test]
+    fn longa_and_maxima_durations() {
+        let score = parse("**kern\n00c\n000d\n*-\n");
+        let parts = score.parts();
+        let elems: Vec<&Note> = parts[0]
+            .measures
+            .iter()
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.elements)
+            .flat_map(|e| e.notes())
+            .collect();
+        let c_total: Frac = elems
+            .iter()
+            .filter(|n| n.pitch.step == PitchStep::C)
+            .map(|n| n.duration.actual_duration())
+            .sum();
+        let d_total: Frac = elems
+            .iter()
+            .filter(|n| n.pitch.step == PitchStep::D)
+            .map(|n| n.duration.actual_duration())
+            .sum();
+        assert_eq!(c_total, Frac::from_integer(4));
+        assert_eq!(d_total, Frac::from_integer(8));
     }
 
     #[test]
     fn chords_rests_and_ties() {
-        let doc = parse("**kern\n4c 4e 4g\n4r\n[2d\n2d]\n*-\n");
-        let score = crate::ir::lower::lower_to_score(&doc);
+        let score = parse("**kern\n4c 4e 4g\n4r\n[2d\n2d]\n*-\n");
         let elems: Vec<_> = score.parts()[0]
             .measures
             .iter()
@@ -798,8 +818,7 @@ mod tests {
 
     #[test]
     fn spines_become_parts_top_down() {
-        let doc = parse("**kern\t**kern\n*I\"Bass\t*I\"Soprano\n4C\t4g\n*-\t*-\n");
-        let score = crate::ir::lower::lower_to_score(&doc);
+        let score = parse("**kern\t**kern\n*I\"Bass\t*I\"Soprano\n4C\t4g\n*-\t*-\n");
         let parts = score.parts();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].name, "Soprano", "rightmost spine is the top part");
@@ -808,15 +827,14 @@ mod tests {
 
     #[test]
     fn interpretations_key_meter_clef_metadata() {
-        let doc = parse(
+        let score = parse(
             "!!!COM: Bach, Johann Sebastian\n!!!OTL: Test\n**kern\n*clefG2\n*k[f#]\n*G:\n*M3/4\n4g\n*-\n",
         );
         assert_eq!(
-            doc.metadata.composer.as_deref(),
+            score.metadata.composer.as_deref(),
             Some("Bach, Johann Sebastian")
         );
-        assert_eq!(doc.metadata.title.as_deref(), Some("Test"));
-        let score = crate::ir::lower::lower_to_score(&doc);
+        assert_eq!(score.metadata.title.as_deref(), Some("Test"));
         let attrs = score.parts()[0].measures[0].attributes.as_ref().unwrap();
         assert_eq!(attrs.key.unwrap().fifths, 1);
         assert_eq!(attrs.time.as_ref().unwrap().beats, "3");
@@ -826,7 +844,7 @@ mod tests {
     #[test]
     fn spine_split_is_a_clear_error() {
         let err = HumdrumToIrAdapter::new()
-            .convert_str_to_music("**kern\n*^\n4c\t4e\n*v\t*v\n*-\n")
+            .convert_str("**kern\n*^\n4c\t4e\n*v\t*v\n*-\n")
             .unwrap_err();
         assert!(err.to_string().contains("spine"), "{err}");
     }
@@ -834,15 +852,18 @@ mod tests {
     #[test]
     fn malformed_input_does_not_panic() {
         let a = HumdrumToIrAdapter::new();
+        let dashes = format!("**kern\n*k[{}]\n4c\n*-\n", "-".repeat(130));
         for bad in [
             "",
             "**kern\n",
             "**kern\n999999999999999999999c\n*-\n",
             "**kern\n4c 4x zz\n*-\n",
             "**kern\n0%0q\n*-\n",
+            "**kern\n*M4/0\n*MMNaN\n*MM-10\n4c\n*-\n",
             "!!!COM\n**kern\n=\n*-\n",
+            dashes.as_str(),
         ] {
-            let _ = a.convert_str_to_music(bad);
+            let _ = a.convert_str(bad);
         }
     }
 }

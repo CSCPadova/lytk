@@ -7,7 +7,6 @@ use std::path::Path;
 
 use thiserror::Error;
 
-use crate::ir::music::MusicDocument;
 use crate::ir::Score;
 
 pub mod abc_to_ir;
@@ -66,14 +65,6 @@ fn too_long() -> AdapterError {
     ))
 }
 
-/// Refuse music longer than [`MAX_WHOLE_NOTES`].
-pub(crate) fn check_music_length(music: &crate::ir::music::Music) -> Result<()> {
-    if music.approx_length() > f64::from(MAX_WHOLE_NOTES) {
-        return Err(too_long());
-    }
-    Ok(())
-}
-
 /// Refuse a score longer than [`MAX_WHOLE_NOTES`]: its longest part, each
 /// measure as long as its longest voice.
 pub(crate) fn check_score_length(score: &Score) -> Result<()> {
@@ -106,7 +97,7 @@ pub(crate) fn check_score_length(score: &Score) -> Result<()> {
 // Traits
 // ---------------------------------------------------------------------------
 
-/// Adapter that reads a format and produces an IR [`Score`] (Layer 2).
+/// Adapter that reads a format and produces an IR [`Score`].
 pub trait ToIrAdapter {
     /// Parse a file (path) into an IR score.
     fn convert_file(&self, path: &Path) -> Result<Score>;
@@ -115,7 +106,7 @@ pub trait ToIrAdapter {
     fn convert_str(&self, text: &str) -> Result<Score>;
 }
 
-/// Adapter that takes an IR [`Score`] (Layer 2) and emits a format.
+/// Adapter that takes an IR [`Score`] and emits a format.
 pub trait FromIrAdapter {
     /// Render a score to a format string.
     fn convert(&self, score: &Score) -> Result<String>;
@@ -123,36 +114,6 @@ pub trait FromIrAdapter {
     /// Render a score and write it to a file.
     fn write(&self, score: &Score, path: &Path) -> Result<()> {
         let output = self.convert(score)?;
-        std::fs::write(path, output)?;
-        Ok(())
-    }
-}
-
-/// Adapter that reads a format and produces a [`MusicDocument`] (Layer 1).
-///
-/// This is the preferred trait for format parsers in the new two-layer architecture.
-/// Parsers that implement `ToIrAdapter` can get a default implementation via the
-/// lift pass (`Score → Music`).
-pub trait ToMusicAdapter {
-    /// Parse a file (path) into a Music tree.
-    fn convert_file_to_music(&self, path: &Path) -> Result<MusicDocument>;
-
-    /// Parse an in-memory string into a Music tree.
-    fn convert_str_to_music(&self, text: &str) -> Result<MusicDocument>;
-}
-
-/// Adapter that takes a [`MusicDocument`] (Layer 1) and emits a format.
-///
-/// This is the preferred trait for format emitters in the new two-layer architecture.
-/// Emitters that implement `FromIrAdapter` can get a default implementation via the
-/// lower pass (`Music → Score`).
-pub trait FromMusicAdapter {
-    /// Render a Music tree to a format string.
-    fn convert_music(&self, doc: &MusicDocument) -> Result<String>;
-
-    /// Render a Music tree and write it to a file.
-    fn write_music(&self, doc: &MusicDocument, path: &Path) -> Result<()> {
-        let output = self.convert_music(doc)?;
         std::fs::write(path, output)?;
         Ok(())
     }
@@ -234,7 +195,7 @@ fn stand_in(c: char) -> char {
 /// One character reference or predefined entity at the start of `s` (just
 /// past its `&`): the character and the bytes it took, `;` included.
 fn xml_entity(s: &str) -> Option<(char, usize)> {
-    let end = s.get(..12).unwrap_or(s).find(';')?;
+    let end = s.bytes().take(12).position(|b| b == b';')?;
     let name = &s[..end];
     let c = match name {
         "lt" => '<',
@@ -377,8 +338,7 @@ pub(crate) fn restore_xml_text(s: &str) -> String {
         .collect()
 }
 
-/// Rewrite fractional `<alter>` contents in raw MusicXML to encoded integers.
-pub(crate) fn encode_fractional_alters(xml: String) -> String {
+fn rewrite_alter_tags(xml: String, rewrite: impl Fn(&str) -> Option<String>) -> String {
     if !xml.contains("<alter>") {
         return xml;
     }
@@ -391,11 +351,9 @@ pub(crate) fn encode_fractional_alters(xml: String) -> String {
         };
         let val = after[..end].trim();
         out.push_str(&rest[..start + 7]);
-        match val.parse::<f64>() {
-            Ok(f) if f.fract() != 0.0 && (-3.0..=3.0).contains(&f) => {
-                out.push_str(&(ALTER_ENC_BASE + (f * 100.0).round() as i32).to_string());
-            }
-            _ => out.push_str(val),
+        match rewrite(val) {
+            Some(r) => out.push_str(&r),
+            None => out.push_str(val),
         }
         out.push_str("</alter>");
         rest = &after[end + 8..];
@@ -404,38 +362,32 @@ pub(crate) fn encode_fractional_alters(xml: String) -> String {
     out
 }
 
+/// Rewrite fractional `<alter>` contents in raw MusicXML to encoded integers.
+pub(crate) fn encode_fractional_alters(xml: String) -> String {
+    rewrite_alter_tags(xml, |val| match val.parse::<f64>() {
+        Ok(f) if f.fract() != 0.0 && (-3.0..=3.0).contains(&f) => {
+            Some((ALTER_ENC_BASE + (f * 100.0).round() as i32).to_string())
+        }
+        _ => None,
+    })
+}
+
 /// Rewrite encoded `<alter>` integers in serialized MusicXML back to decimals.
 pub(crate) fn decode_fractional_alters(xml: String) -> String {
-    if !xml.contains("<alter>") {
-        return xml;
-    }
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml.as_str();
-    while let Some(start) = rest.find("<alter>") {
-        let after = &rest[start + 7..];
-        let Some(end) = after.find("</alter>") else {
-            break;
-        };
-        let val = after[..end].trim();
-        out.push_str(&rest[..start + 7]);
-        match val.parse::<i32>() {
-            Ok(e) if (ALTER_ENC_MIN..=ALTER_ENC_MAX).contains(&e) => {
-                out.push_str(&format!("{}", (e - ALTER_ENC_BASE) as f64 / 100.0));
-            }
-            _ => out.push_str(val),
+    rewrite_alter_tags(xml, |val| match val.parse::<i32>() {
+        Ok(e) if (ALTER_ENC_MIN..=ALTER_ENC_MAX).contains(&e) => {
+            Some(format!("{}", (e - ALTER_ENC_BASE) as f64 / 100.0))
         }
-        out.push_str("</alter>");
-        rest = &after[end + 8..];
-    }
-    out.push_str(rest);
-    out
+        _ => None,
+    })
 }
 
 /// Normalize single-quoted XML attributes (`a='v'`) to double quotes: the
 /// `musicxml` crate's tokenizer silently drops notes carrying single-quoted
 /// attributes on nested elements (Sibelius exports, acid test 99a). Only
-/// rewrites inside tags, so apostrophes in text content are untouched;
-/// `<!…>` comment/doctype sections are skipped.
+/// rewrites inside tags, outside double-quoted attribute values, so apostrophes
+/// in text content and double-quoted attributes are untouched; `<!…>`
+/// comment/doctype sections are skipped.
 pub(crate) fn normalize_attribute_quotes(xml: String) -> String {
     if !xml.contains('\'') {
         return xml;
@@ -443,6 +395,7 @@ pub(crate) fn normalize_attribute_quotes(xml: String) -> String {
     let bytes = xml.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut in_tag = false;
+    let mut in_dquote = false;
     let mut skip_special = false;
     let mut i = 0;
     while i < bytes.len() {
@@ -450,8 +403,19 @@ pub(crate) fn normalize_attribute_quotes(xml: String) -> String {
         if !in_tag {
             if b == b'<' {
                 in_tag = true;
+                in_dquote = false;
                 skip_special = bytes.get(i + 1) == Some(&b'!');
             }
+            out.push(b);
+            i += 1;
+        } else if in_dquote {
+            if b == b'"' {
+                in_dquote = false;
+            }
+            out.push(b);
+            i += 1;
+        } else if b == b'"' {
+            in_dquote = true;
             out.push(b);
             i += 1;
         } else if b == b'>' {

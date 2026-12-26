@@ -134,15 +134,20 @@ pub(super) fn camel_to_lower(s: &str) -> String {
     }
 }
 
-/// Simple Roman numeral for staff numbering (1-5).
-pub(super) fn roman(n: u8) -> &'static str {
+/// Roman numeral (or unique alphabetic suffix for >10 staves) for staff variable names.
+pub(super) fn roman(n: u8) -> String {
     match n {
-        1 => "I",
-        2 => "II",
-        3 => "III",
-        4 => "IV",
-        5 => "V",
-        _ => "X",
+        1 => "I".into(),
+        2 => "II".into(),
+        3 => "III".into(),
+        4 => "IV".into(),
+        5 => "V".into(),
+        6 => "VI".into(),
+        7 => "VII".into(),
+        8 => "VIII".into(),
+        9 => "IX".into(),
+        10 => "X".into(),
+        _ => index_to_alpha(n as usize),
     }
 }
 

@@ -19,6 +19,17 @@ import numpy as np
 
 from lytk import _core
 
+__all__ = [
+    "JS_METRICS",
+    "compute_descriptors",
+    "aggregate_descriptor_stats",
+    "js_descriptor_similarity",
+    "js_similarity",
+    "lilybert_embed",
+    "frechet_music_distance",
+    "load_documents",
+]
+
 # ---------------------------------------------------------------------------
 # JS-similarity over the three MusPy descriptors
 # ---------------------------------------------------------------------------
@@ -33,14 +44,14 @@ JS_METRICS: tuple[str, ...] = (
 
 
 def compute_descriptors(
-    doc, resolution: int = 480
+    score: _core.Score, resolution: int = 480
 ) -> dict[str, float | None]:
-    """The JS descriptors for one ``MusicDocument`` (``None`` where undefined)."""
-    m = _core.compute_metrics(doc, resolution)
+    """The JS descriptors for one :class:`lytk.Score` (``None`` where undefined)."""
+    m = _core.compute_metrics(score, resolution)
     out: dict[str, float | None] = {}
     for k in JS_METRICS:
         v = m.get(k)
-        out[k] = None if v is None or (isinstance(v, float) and math.isnan(v)) else float(v)
+        out[k] = None if v is None or not math.isfinite(float(v)) else float(v)
     return out
 
 
@@ -51,20 +62,22 @@ def aggregate_descriptor_stats(
     if not per_file:
         return {}
     out: dict[str, dict] = {}
-    keys = list(next(iter(per_file.values())).keys())
+    keys: list[str] = list(dict.fromkeys(k for d in per_file.values() for k in d))
     for metric in keys:
         values = [
-            v[metric]
+            float(v[metric])
             for v in per_file.values()
-            if v.get(metric) is not None
+            if metric in v
+            and v[metric] is not None
             and isinstance(v[metric], (int, float))
             and not isinstance(v[metric], bool)
+            and math.isfinite(float(v[metric]))
         ]
         n = len(values)
         if n == 0:
             out[metric] = {"mean": None, "std": None, "n": 0}
         elif n == 1:
-            out[metric] = {"mean": float(values[0]), "std": None, "n": 1}
+            out[metric] = {"mean": values[0], "std": None, "n": 1}
         else:
             mean = sum(values) / n
             var = sum((x - mean) ** 2 for x in values) / (n - 1)
@@ -99,30 +112,34 @@ def js_descriptor_similarity(
 ) -> float | None:
     """``100 * exp(-2 * mean_JS)`` over the descriptor distributions.
 
-    Returns ``None`` if any descriptor lacks a usable mean/std (e.g. < 2 files,
-    or zero variance).
+    Returns ``None`` if ``metrics`` is empty or any descriptor lacks a usable
+    finite mean/std (e.g. < 2 files, or zero variance).
     """
+    if not metrics:
+        return None
     js_vals: list[float] = []
     for metric in metrics:
         m_stats = model_agg.get(metric, {})
         r_stats = ref_agg.get(metric, {})
         mu1, s1 = m_stats.get("mean"), m_stats.get("std")
         mu2, s2 = r_stats.get("mean"), r_stats.get("std")
-        if any(v is None for v in (mu1, s1, mu2, s2)):
+        if any(v is None or not math.isfinite(float(v)) for v in (mu1, s1, mu2, s2)):
             return None
-        if s1 <= 0 or s2 <= 0:
+        if s1 <= 0 or s2 <= 0:  # type: ignore[operator]
             return None
-        js_vals.append(_js_divergence_gaussian(mu1, s1, mu2, s2))
+        js_vals.append(_js_divergence_gaussian(float(mu1), float(s1), float(mu2), float(s2)))  # type: ignore[arg-type]
     return 100.0 * math.exp(-2.0 * (sum(js_vals) / len(js_vals)))
 
 
-def js_similarity(model_docs: Iterable, ref_docs: Iterable) -> float | None:
-    """Convenience: JS-similarity between two iterables of ``MusicDocument``."""
+def js_similarity(
+    model_scores: Iterable[_core.Score], ref_scores: Iterable[_core.Score]
+) -> float | None:
+    """Convenience: JS-similarity between two iterables of :class:`lytk.Score`."""
     model_agg = aggregate_descriptor_stats(
-        {str(i): compute_descriptors(d) for i, d in enumerate(model_docs)}
+        {str(i): compute_descriptors(d) for i, d in enumerate(model_scores)}
     )
     ref_agg = aggregate_descriptor_stats(
-        {str(i): compute_descriptors(d) for i, d in enumerate(ref_docs)}
+        {str(i): compute_descriptors(d) for i, d in enumerate(ref_scores)}
     )
     return js_descriptor_similarity(model_agg, ref_agg)
 
@@ -145,6 +162,9 @@ def lilybert_embed(
 
     ``embed_layer=6`` reproduces the paper; pass ``None`` for the final layer.
     """
+    if not docs:
+        return np.empty((0, 0), dtype=np.float32)
+
     import torch
     from transformers import AutoModel, PreTrainedTokenizerFast
 
@@ -169,7 +189,7 @@ def lilybert_embed(
                 else out.last_hidden_state[:, 0, :]
             )
             chunks.append(cls.detach().float().cpu().numpy())
-    return np.concatenate(chunks, axis=0) if chunks else np.empty((0, 0))
+    return np.concatenate(chunks, axis=0)
 
 
 def frechet_music_distance(x: np.ndarray, y: np.ndarray, *, eps: float = 1e-6) -> float:
@@ -179,11 +199,17 @@ def frechet_music_distance(x: np.ndarray, y: np.ndarray, *, eps: float = 1e-6) -
     """
     from scipy import linalg
 
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    if y.ndim == 1:
+        y = y[:, None]
     if x.shape[0] < 2 or y.shape[0] < 2:
         raise ValueError(f"need >=2 docs per set (got {x.shape[0]}, {y.shape[0]})")
     mu_x, mu_y = x.mean(axis=0), y.mean(axis=0)
-    sigma_x = np.cov(x, rowvar=False)
-    sigma_y = np.cov(y, rowvar=False)
+    sigma_x = np.atleast_2d(np.cov(x, rowvar=False))
+    sigma_y = np.atleast_2d(np.cov(y, rowvar=False))
     diff = mu_x - mu_y
     covmean = linalg.sqrtm(sigma_x @ sigma_y)
     if not np.isfinite(covmean).all():

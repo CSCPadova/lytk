@@ -130,7 +130,9 @@ fn sink_one(m: &mut Measure, d: Direction) -> Option<Direction> {
             }
         }
         e => {
-            let n = &mut e.notes_mut()[0];
+            let Some(n) = e.notes_mut().first_mut() else {
+                return Some(d);
+            };
             if let Some(dy) = d.dynamic {
                 n.dynamics.push(dy);
             } else if let Some(w) = d.wedge {

@@ -1,7 +1,6 @@
 //! Part-level and measure-level musicxml element construction.
 
 use super::IrToMxmlAdapter;
-use crate::ir::articulation::Placement;
 use crate::ir::direction::{BarlineType, Direction};
 use crate::ir::duration::Frac;
 use crate::ir::harmony::{FiguredBass, Harmony};
@@ -62,37 +61,12 @@ impl IrToMxmlAdapter {
         }
     }
 
-    /// Build the `<direction>` elements for a rest's dynamics and wedges (all
-    /// placed below). Shared by the anchor-spacer, spacer, and normal-rest paths.
+    /// Build `<direction>` elements for a rest's dynamics, wedges, and text.
     fn rest_direction_elements(&self, r: &crate::ir::note::Rest) -> Vec<mxml::MeasureElement> {
-        let mut out = Vec::new();
-        for dyn_mark in &r.dynamics {
-            let dir = Direction {
-                dynamic: Some(dyn_mark.clone()),
-                placement: Placement::Below,
-                ..Direction::default()
-            };
-            out.push(self.direction_element(&dir));
-        }
-        for wedge in &r.wedges {
-            let dir = Direction {
-                wedge: Some(wedge.clone()),
-                placement: Placement::Below,
-                ..Direction::default()
-            };
-            out.push(self.direction_element(&dir));
-        }
-        // Text names its staff, as it did as a bar-level direction.
-        for td in &r.text_directions {
-            let dir = Direction {
-                text: Some(td.clone()),
-                placement: td.placement,
-                staff: r.staff,
-                ..Direction::default()
-            };
-            out.push(self.direction_element(&dir));
-        }
-        out
+        self.build_element_direction_elements(&r.dynamics, &r.wedges, &r.text_directions, r.staff)
+            .into_iter()
+            .map(mxml::MeasureElement::Direction)
+            .collect()
     }
 
     fn build_measure_elements(
@@ -469,6 +443,7 @@ impl IrToMxmlAdapter {
             let mode_val = match k.mode.as_str() {
                 "major" => mdt::Mode::Major,
                 "minor" => mdt::Mode::Minor,
+                "ionian" => mdt::Mode::Ionian,
                 "dorian" => mdt::Mode::Dorian,
                 "phrygian" => mdt::Mode::Phrygian,
                 "lydian" => mdt::Mode::Lydian,
@@ -518,6 +493,8 @@ impl IrToMxmlAdapter {
                     "cut" => Some(mdt::TimeSymbol::Cut),
                     "single-number" => Some(mdt::TimeSymbol::SingleNumber),
                     "normal" => Some(mdt::TimeSymbol::Normal),
+                    "note" => Some(mdt::TimeSymbol::Note),
+                    "dotted-note" => Some(mdt::TimeSymbol::DottedNote),
                     _ => None,
                 };
             }
@@ -729,10 +706,8 @@ impl IrToMxmlAdapter {
                 attributes: mxml::RepeatAttributes {
                     direction: dir,
                     after_jump: None,
-                    // Only the forward barline of a repeat carries the count.
                     times: barline
                         .repeat_times
-                        .filter(|_| matches!(rd, crate::ir::direction::RepeatDirection::Forward))
                         .map(|t| mdt::NonNegativeInteger(t as u32)),
                     winged: None,
                 },

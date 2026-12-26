@@ -320,7 +320,7 @@ class TestPositions:
             "tests/fixtures/xml/46e-PickupMeasure-SecondVoiceStartsLater.xml"
         )
         onsets = {
-            (r[0], r[2]) for r in lytk.to_note_array(s.to_music_document()).tolist()
+            (r[0], r[2]) for r in lytk.to_note_array(s).tolist()
         }
         assert (960, 60) in onsets
 
@@ -341,9 +341,8 @@ class TestPositions:
         assert "g2:7" in lytk.to_lilypond(s)
 
     def test_lilypond_to_lilypond_keeps_chord_symbols(self):
-        # The CLI's ly -> ly route (the music tree) used to drop them.
         src = r"<< \new ChordNames \chordmode { c2 g2:7 } \new Staff { c'2 d'2 } >>"
-        assert "g2:7" in lytk.to_lilypond_music(lytk.from_lilypond_music_string(src))
+        assert "g2:7" in lytk.to_lilypond(lytk.from_lilypond_string(src))
 
     def test_abc_fine_is_text_and_nc_a_no_chord(self):
         s = lytk.from_abc_string('X:1\nL:1/4\nK:C\n"Fine"C "N.C."D "G7b9"E F|\n')
@@ -396,10 +395,10 @@ class TestWriters:
             + "<direction><direction-type><dynamics><ff/></dynamics>"
             "</direction-type></direction>" + xml_note("D", dur=2)
         )
-        out = lytk.to_lilypond_music(lytk.from_musicxml_string(xml).to_music_document())
+        out = lytk.to_lilypond(lytk.from_musicxml_string(xml))
         back = ir_notes(lytk.from_lilypond_string(out))
-        assert [n.get("dynamics", []) for n in back] == [[], []]  # a direction at D's onset
-        assert out.index("c'2") < out.index(r"<>\ff") < out.index("d'2")
+        assert [n.get("dynamics", []) for n in back] == [[], []]  # direction at D's onset
+        assert r"d'2\ff" in out
 
     def test_musicxml_da_capo_is_written_once(self):
         xml = xml_part(
@@ -459,7 +458,7 @@ class TestWriters:
 class TestRepresentations:
     def test_dynamics_stay_in_their_part(self):
         s = ly(r"<< \new Staff { c'4\f d' e' f'\pp } \new Staff { c4 d e f } >>")
-        rows = lytk.to_note_array(s.to_music_document()).tolist()
+        rows = lytk.to_note_array(s).tolist()
         low = [r[3] for r in rows if r[2] < 60]
         assert 33 not in low
 
@@ -468,7 +467,7 @@ class TestRepresentations:
             xml_note("E"),
             "<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>",
         )
-        rows = lytk.to_note_array(lytk.from_musicxml_string(x).to_music_document())
+        rows = lytk.to_note_array(lytk.from_musicxml_string(x))
         assert rows[0][2] == 62
 
     def test_note_arrays_read_direction_dynamics(self):
@@ -476,12 +475,12 @@ class TestRepresentations:
             "<direction><direction-type><dynamics><ff/></dynamics></direction-type></direction>"
             + xml_note("C")
         )
-        rows = lytk.to_note_array(lytk.from_musicxml_string(x).to_music_document())
+        rows = lytk.to_note_array(lytk.from_musicxml_string(x))
         assert rows[0][3] > 64
 
     def test_grace_chords_take_no_time(self):
         rows = lytk.to_note_array(
-            ly(r"{ \grace <d' f'>8 c'4 d'4 }").to_music_document()
+            ly(r"{ \grace <d' f'>8 c'4 d'4 }")
         )
         assert [r[0] for r in rows.tolist() if r[2] == 60] == [0]
 

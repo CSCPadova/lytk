@@ -9,7 +9,6 @@ use crate::ir::note::VoiceElement;
 pub(super) use crate::ir::beams::beam_level_for_duration;
 
 use super::state::PartBuild;
-use crate::ir::timeline::Event;
 
 /// Assign a multi-staff `<staff>` and placement to a direction by content,
 /// for piano grand staves: the sustain pedal goes below the bottom staff;
@@ -223,10 +222,5 @@ pub(super) fn part_is_dynamics_only(pb: &PartBuild) -> bool {
             _ => {}
         }
     }
-    let has_direction = pb
-        .tl
-        .events
-        .iter()
-        .any(|(_, ev)| matches!(ev, Event::Direction(_)));
-    pb.context == "Dynamics" || all_spacers || has_direction
+    pb.context == "Dynamics" || all_spacers
 }

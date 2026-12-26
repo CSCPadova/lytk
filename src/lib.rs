@@ -8,8 +8,8 @@
 //! the `lytk` package on PyPI.
 //!
 //! ## Architecture
-//! - [`ir`] — the IR: a measure-based [`Score`] (Layer 2) and a recursive
-//!   [`MusicDocument`] music tree (Layer 1), bridged by lift/lower.
+//! - [`ir`] — the shared IR rooted at [`Score`], with an internal positioned
+//!   `Timeline`/`Grid` bar-splitter for measure-free readers.
 //! - [`adapters`] — per-format readers/writers ([`ToIrAdapter`]/[`FromIrAdapter`]).
 //! - [`diagnostics`] — what a reader found wrong with its input.
 //! - [`transforms`] — composable IR passes.
@@ -26,8 +26,7 @@
 //! # Ok::<(), _core::adapters::AdapterError>(())
 //! ```
 //!
-//! The most-used types are re-exported at the crate root: [`Score`] and
-//! [`MusicDocument`].
+//! The core IR root [`Score`] is re-exported at the crate root.
 
 pub mod adapters;
 pub mod diagnostics;
@@ -36,8 +35,7 @@ pub mod parser;
 pub mod representations;
 pub mod transforms;
 
-// Re-export the core IR types at the crate root for Rust consumers.
-pub use ir::music::MusicDocument;
+// Re-export the core IR type at the crate root for Rust consumers.
 pub use ir::Score;
 
 // The PyO3 bindings that make up the `lytk._core` extension module.

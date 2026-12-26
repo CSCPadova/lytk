@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use crate::ir::articulation::{
-    ArticulationType, FermataShape, OrnamentType, Placement, SlurEvent, StartStop, TieEvent,
+    ArticulationType, OrnamentType, Placement, SlurEvent, StartStop, TieEvent,
 };
 use crate::ir::direction::{
     Barline, BarlineType, Direction, LayoutBreakType, OctaveShift, PedalEvent, RepeatDirection,
@@ -439,55 +439,39 @@ fn handle_symbol(state: &mut WalkState, children: &[Node], i: usize, sym: &str) 
                 1
             };
             let attachments = consume_attachments(state, children, &mut i);
+            let mut push_spacer = |first: bool, d: crate::ir::duration::Duration| -> bool {
+                if state.stopped() {
+                    return false;
+                }
+                let mut rest = Rest::new(d);
+                rest.is_spacer = true;
+                if first {
+                    apply_rest_attachments(&mut rest, &attachments);
+                }
+                state.push_voice_element(VoiceElement::Rest(rest));
+                true
+            };
             match scale {
                 Some(frac) if *frac.denom() != 1 => {
                     // Fractional multiplier: scale the duration
                     dur.base *= frac;
-                    for _ in 0..repeat_count {
-                        if state.stopped() {
+                    for k in 0..repeat_count {
+                        if !push_spacer(k == 0, dur.clone()) {
                             break;
                         }
-                        let mut rest = Rest::new(dur.clone());
-                        rest.is_spacer = true;
-                        state.push_voice_element(VoiceElement::Rest(rest));
                     }
                 }
                 Some(frac) => {
                     // Integer multiplier: push N spacer rests
                     let count = *frac.numer() as u32;
-                    for _ in 0..count {
-                        if state.stopped() {
+                    for k in 0..count {
+                        if !push_spacer(k == 0, dur.clone()) {
                             break;
                         }
-                        let mut rest = Rest::new(dur.clone());
-                        rest.is_spacer = true;
-                        state.push_voice_element(VoiceElement::Rest(rest));
                     }
                 }
                 None => {
-                    let mut rest = Rest::new(dur);
-                    rest.is_spacer = true;
-                    state.push_voice_element(VoiceElement::Rest(rest));
-                }
-            }
-            // Apply dynamic attachments to the spacer rest that was just pushed.
-            // attach_dynamic / attach_articulation look at current_voice.last_mut()
-            // which is the spacer rest.
-            for att in &attachments {
-                if is_dynamic_name(att)
-                    || matches!(
-                        att.as_str(),
-                        "\\<" | "\\>" | "\\!" | "\\crescendo" | "\\decrescendo" | "\\dim"
-                    )
-                {
-                    attach_dynamic(state, att);
-                } else if att == "\\fermata" {
-                    if let Some(VoiceElement::Rest(r)) = state.current_voice.last_mut() {
-                        r.fermata = Some(crate::ir::articulation::Fermata {
-                            shape: FermataShape::Normal,
-                            inverted: false,
-                        });
-                    }
+                    push_spacer(true, dur);
                 }
             }
         }
@@ -621,7 +605,7 @@ pub(super) fn handle_escaped_word(
                             KeyMode::Major
                         };
                         let fifths = pitch_to_fifths(step, alter, mode) as i8;
-                        let ks = KeySignature { fifths, mode };
+                        let ks = state.transpose_key(KeySignature { fifths, mode });
                         state.add_event(Event::Key(ks));
                     }
                 }
@@ -1479,16 +1463,21 @@ pub(super) fn handle_punctuation(state: &mut WalkState, punc: &str) {
             }
         }
         "~" => {
-            // Tie: attach to most recent note or chord
-            let target = match state.current_voice.last_mut() {
-                Some(VoiceElement::Note(note)) => Some(note.as_mut()),
-                Some(VoiceElement::Chord(chord)) => chord.notes.first_mut(),
-                _ => None,
-            };
-            if let Some(note) = target {
-                note.ties.push(TieEvent {
-                    tie_type: StartStop::Start,
-                });
+            // Tie: attach to most recent note or every note of a chord
+            match state.current_voice.last_mut() {
+                Some(VoiceElement::Note(note)) => {
+                    note.ties.push(TieEvent {
+                        tie_type: StartStop::Start,
+                    });
+                }
+                Some(VoiceElement::Chord(chord)) => {
+                    for note in &mut chord.notes {
+                        note.ties.push(TieEvent {
+                            tie_type: StartStop::Start,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}

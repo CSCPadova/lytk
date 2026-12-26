@@ -17,7 +17,9 @@
 use std::collections::BTreeMap;
 
 use crate::ir::articulation::{StartStop, TieEvent};
-use crate::ir::direction::{Barline, BarlineType, Direction};
+use crate::ir::direction::{
+    Barline, BarlineLocation, BarlineType, Direction, EndingType, RepeatDirection,
+};
 use crate::ir::duration::{Duration, Frac};
 use crate::ir::harmony::{FiguredBass, Harmony};
 use crate::ir::measure::{
@@ -25,6 +27,8 @@ use crate::ir::measure::{
 };
 use crate::ir::notate::notate;
 use crate::ir::note::{Note, Rest, VoiceElement};
+use crate::ir::part::Part;
+use crate::ir::score::{Score, ScoreChild, ScoreMetadata};
 use crate::ir::voice::Voice;
 
 /// Something that happens at a position but is not a voice element.
@@ -75,6 +79,60 @@ impl Event {
 impl Timeline {
     pub(crate) fn add(&mut self, pos: Frac, ev: Event) {
         self.events.push((pos, ev));
+    }
+
+    /// Record a barline at `pos`, splitting combined close+open barlines
+    /// (`::`, or `|:` closing an ending) into right and left events.
+    pub(crate) fn add_barline(&mut self, pos: Frac, b: &Barline) {
+        use BarlineType::{Regular, RepeatBackward, RepeatBoth, RepeatForward};
+        let forward = matches!(b.style, RepeatForward | RepeatBoth)
+            || b.repeat_direction == Some(RepeatDirection::Forward);
+        let backward = matches!(b.style, RepeatBackward | RepeatBoth)
+            || b.repeat_direction == Some(RepeatDirection::Backward);
+        let stops = matches!(
+            b.ending_type,
+            Some(EndingType::Stop | EndingType::Discontinue)
+        );
+        let left = |mut bar: Barline| {
+            bar.location = BarlineLocation::Left;
+            Event::LeftBarline(bar)
+        };
+        let right = |mut bar: Barline| {
+            bar.location = BarlineLocation::Right;
+            Event::RightBarline(bar)
+        };
+        let evs = if forward && (backward || stops) {
+            let mut close = b.clone();
+            close.style = if backward { RepeatBackward } else { Regular };
+            close.repeat_direction = backward.then_some(RepeatDirection::Backward);
+            close.repeat_times = None;
+            let open = Barline {
+                style: RepeatForward,
+                repeat_direction: Some(RepeatDirection::Forward),
+                repeat_times: b.repeat_times,
+                ..Barline::default()
+            };
+            vec![right(close), left(open)]
+        } else {
+            let opens = b.location == BarlineLocation::Left
+                || b.ending_type == Some(EndingType::Start)
+                || forward;
+            vec![if opens {
+                left(b.clone())
+            } else {
+                right(b.clone())
+            }]
+        };
+        for ev in evs {
+            let ev = match ev {
+                Event::RightBarline(mut bar) if pos == zero() => {
+                    bar.location = BarlineLocation::Left;
+                    Event::LeftBarline(bar)
+                }
+                other => other,
+            };
+            self.events.push((pos, ev));
+        }
     }
 
     /// Position after the last element or event.
@@ -176,22 +234,17 @@ impl Timeline {
     /// being folded into a multi-staff part), and move lanes up by `offset`
     /// so they stay disjoint from the staves before it.
     pub(crate) fn into_staff(self, staff: u8, offset: u8) -> Timeline {
-        let lanes = self
-            .lanes
-            .into_iter()
-            .map(|(l, elems)| {
-                let lane = l.saturating_add(offset);
-                let elems = elems
-                    .into_iter()
-                    .map(|(on, mut e)| {
-                        set_staff(&mut e, staff);
-                        set_voice_number(&mut e, lane);
-                        (on, e)
-                    })
-                    .collect();
-                (lane, elems)
-            })
-            .collect();
+        let mut lanes: BTreeMap<u8, Vec<(Frac, VoiceElement)>> = BTreeMap::new();
+        for (l, elems) in self.lanes {
+            let lane = l.saturating_add(offset);
+            let slot = lanes.entry(lane).or_default();
+            for (on, mut e) in elems {
+                set_staff(&mut e, staff);
+                set_voice_number(&mut e, lane);
+                slot.push((on, e));
+            }
+            slot.sort_by_key(|(on, _)| *on);
+        }
         let events = self
             .events
             .into_iter()
@@ -217,23 +270,18 @@ impl Timeline {
     /// staves folded in after `staves` others keeps its own layout.
     pub(crate) fn shift_staves(self, staves: u8, offset: u8) -> Timeline {
         let staff = |s: u8| s.max(1).saturating_add(staves);
-        let lanes = self
-            .lanes
-            .into_iter()
-            .map(|(l, elems)| {
-                let lane = l.saturating_add(offset);
-                let elems = elems
-                    .into_iter()
-                    .map(|(on, mut e)| {
-                        let s = staff(e.staff());
-                        set_staff(&mut e, s);
-                        set_voice_number(&mut e, lane);
-                        (on, e)
-                    })
-                    .collect();
-                (lane, elems)
-            })
-            .collect();
+        let mut lanes: BTreeMap<u8, Vec<(Frac, VoiceElement)>> = BTreeMap::new();
+        for (l, elems) in self.lanes {
+            let lane = l.saturating_add(offset);
+            let slot = lanes.entry(lane).or_default();
+            for (on, mut e) in elems {
+                let s = staff(e.staff());
+                set_staff(&mut e, s);
+                set_voice_number(&mut e, lane);
+                slot.push((on, e));
+            }
+            slot.sort_by_key(|(on, _)| *on);
+        }
         let events = self
             .events
             .into_iter()
@@ -285,10 +333,13 @@ impl Timeline {
         for n in spacer_lanes {
             for (on, e) in self.lanes.remove(&n).unwrap_or_default() {
                 if let VoiceElement::Rest(r) = e {
+                    let staff = if r.staff > 1 { r.staff } else { 0 };
                     for dynamic in r.dynamics {
                         self.events.push((
                             on,
                             Event::direction(Direction {
+                                placement: dynamic.placement,
+                                staff,
                                 dynamic: Some(dynamic),
                                 ..Default::default()
                             }),
@@ -298,6 +349,8 @@ impl Timeline {
                         self.events.push((
                             on,
                             Event::direction(Direction {
+                                placement: wedge.placement,
+                                staff,
                                 wedge: Some(wedge),
                                 ..Default::default()
                             }),
@@ -308,6 +361,7 @@ impl Timeline {
                             on,
                             Event::direction(Direction {
                                 placement: text.placement,
+                                staff,
                                 text: Some(text),
                                 ..Default::default()
                             }),
@@ -560,7 +614,7 @@ impl Grid {
                     let Some(line) = num::CheckedAdd::checked_add(&p, &d) else {
                         continue;
                     };
-                    if p == zero() && d < bar_len {
+                    if p == zero() && d > zero() && d < bar_len {
                         pickup = true;
                     }
                     anchor = line;
@@ -923,19 +977,39 @@ fn note_piece(n: &Note, k: usize, last: usize, d: Duration) -> Note {
         if !chained {
             m.slurs.retain(|s| s.slur_type != StartStop::Stop);
         }
+        if k < last
+            && m.tuplet
+                .as_ref()
+                .is_some_and(|t| t.tuplet_type == StartStop::Stop)
+        {
+            m.tuplet = None;
+        }
         m
     } else {
         let mut m = Note::new(n.pitch, d.clone());
         (m.voice, m.staff, m.velocity) = (n.voice, n.staff, n.velocity);
         m.tremolo_marks = n.tremolo_marks;
+        m.notehead = n.notehead;
+        m.is_cue = n.is_cue;
+        m.print_object = n.print_object;
+        m.no_auto_beam = n.no_auto_beam;
+        m.in_melisma = n.in_melisma;
         m.ties.push(stop);
-        if k == last && !chained {
-            m.slurs = n
-                .slurs
-                .iter()
-                .filter(|s| s.slur_type == StartStop::Stop)
-                .cloned()
-                .collect();
+        if k == last {
+            if !chained {
+                m.slurs = n
+                    .slurs
+                    .iter()
+                    .filter(|s| s.slur_type == StartStop::Stop)
+                    .cloned()
+                    .collect();
+            }
+            if n.tuplet
+                .as_ref()
+                .is_some_and(|t| t.tuplet_type == StartStop::Stop)
+            {
+                m.tuplet = n.tuplet.clone();
+            }
         }
         m
     };
@@ -944,6 +1018,84 @@ fn note_piece(n: &Note, k: usize, last: usize, d: Duration) -> Note {
         m.ties.push(start);
     }
     m
+}
+
+/// Assemble per-staff positioned timelines into a [`Score`]: cuts every part
+/// on one score-wide bar grid (tying notes across bar lines), synchronises
+/// opening/changed meter and key signatures across parts, and hoists marks.
+pub(crate) fn assemble_staves(
+    mut staves: Vec<(Option<String>, Timeline)>,
+    metadata: ScoreMetadata,
+) -> Score {
+    let mut score = Score::new();
+    score.metadata = metadata;
+    if staves.is_empty() {
+        return score;
+    }
+    if let Some(p) = score
+        .metadata
+        .partial_duration
+        .as_ref()
+        .map(|d| d.actual_duration())
+        .filter(|p| *p > zero())
+    {
+        staves[0].1.add(zero(), Event::Partial(p));
+    }
+    let grid = Grid::build_tied(staves.iter().map(|(_, tl)| tl));
+    for (i, (name, tl)) in staves.into_iter().enumerate() {
+        let mut part = Part::new(&format!("P{}", i + 1));
+        part.name = match name {
+            Some(n) if !n.is_empty() => n,
+            _ => format!("Part {}", i + 1),
+        };
+        part.measures = split_tied(tl, &grid);
+        score.children.push(ScoreChild::Part(part));
+    }
+    synchronize_part_attributes(&mut score);
+    crate::ir::marks::hoist(&mut score);
+    score
+}
+
+fn synchronize_part_attributes(score: &mut Score) {
+    let max_measures = score
+        .parts()
+        .iter()
+        .map(|p| p.measures.len())
+        .max()
+        .unwrap_or(0);
+    let mut unified_time: Vec<Option<TimeSignature>> = vec![None; max_measures];
+    let mut unified_key: Vec<Option<KeySignature>> = vec![None; max_measures];
+    for part in score.parts() {
+        for (mi, m) in part.measures.iter().enumerate() {
+            if let Some(ref attrs) = m.attributes {
+                if attrs.time.is_some() && unified_time[mi].is_none() {
+                    unified_time[mi] = attrs.time.clone();
+                }
+                if attrs.key.is_some() && unified_key[mi].is_none() {
+                    unified_key[mi] = attrs.key;
+                }
+            }
+        }
+    }
+    for part in score.parts_mut() {
+        for (mi, m) in part.measures.iter_mut().enumerate() {
+            if mi >= max_measures {
+                break;
+            }
+            if let Some(ref ts) = unified_time[mi] {
+                let ma = m.attributes.get_or_insert_with(MeasureAttributes::default);
+                if ma.time.is_none() {
+                    ma.time = Some(ts.clone());
+                }
+            }
+            if let Some(ref ks) = unified_key[mi] {
+                let ma = m.attributes.get_or_insert_with(MeasureAttributes::default);
+                if ma.key.is_none() {
+                    ma.key = Some(*ks);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

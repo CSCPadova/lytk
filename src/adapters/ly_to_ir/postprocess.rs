@@ -141,14 +141,27 @@ fn assign_slur_numbers_in_part(part: &mut Part) {
 
 fn resolve_ties_in_part(part: &mut Part) {
     use std::collections::BTreeMap;
-    // Per voice number, the ordered (measure, voice-index, element-index) of
-    // every Note/Chord in document order.
-    let mut by_voice: BTreeMap<u8, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    // Per voice number, the ordered stream of non-grace Notes/Chords (`Some`),
+    // with non-spacer Rests recorded as `None` so ties never jump across rests.
+    type ElemIndex = (usize, usize, usize);
+    let mut by_voice: BTreeMap<u8, Vec<Option<ElemIndex>>> = BTreeMap::new();
     for (mi, m) in part.measures.iter().enumerate() {
         for (vi, v) in m.voices.iter().enumerate() {
             for (ei, e) in v.elements.iter().enumerate() {
-                if matches!(e, VoiceElement::Note(_) | VoiceElement::Chord(_)) {
-                    by_voice.entry(v.number).or_default().push((mi, vi, ei));
+                if e.is_grace() {
+                    continue;
+                }
+                match e {
+                    VoiceElement::Note(_) | VoiceElement::Chord(_) => {
+                        by_voice
+                            .entry(v.number)
+                            .or_default()
+                            .push(Some((mi, vi, ei)));
+                    }
+                    VoiceElement::Rest(r) if !r.is_spacer => {
+                        by_voice.entry(v.number).or_default().push(None);
+                    }
+                    VoiceElement::Rest(_) => {}
                 }
             }
         }
@@ -157,8 +170,9 @@ fn resolve_ties_in_part(part: &mut Part) {
     let mut stops: Vec<(usize, usize, usize, Pitch)> = Vec::new();
     for seq in by_voice.values() {
         for w in seq.windows(2) {
-            let (m0, v0, e0) = w[0];
-            let (m1, v1, e1) = w[1];
+            let (Some((m0, v0, e0)), Some((m1, v1, e1))) = (w[0], w[1]) else {
+                continue;
+            };
             let starts = tie_start_pitches(&part.measures[m0].voices[v0].elements[e0]);
             for p in starts {
                 if element_has_pitch(&part.measures[m1].voices[v1].elements[e1], &p) {

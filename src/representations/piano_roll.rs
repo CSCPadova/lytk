@@ -132,26 +132,33 @@ pub fn from_piano_roll(pr: &PianoRoll) -> NoteArray {
 mod tests {
     use super::*;
     use crate::ir::duration::Duration;
-    use crate::ir::music::{Music, MusicDocument};
+    use crate::ir::measure::Measure;
+    use crate::ir::note::{Chord, Note, Rest, VoiceElement};
+    use crate::ir::part::Part;
     use crate::ir::pitch::{Pitch, PitchStep};
+    use crate::ir::score::{Score, ScoreChild};
+    use crate::ir::voice::Voice;
     use crate::representations::note_array::to_note_array;
 
-    fn note(step: PitchStep, octave: i32, dur: Duration) -> Music {
-        Music::Note {
-            pitch: Pitch::new(step, octave),
-            duration: dur,
-            annotations: vec![],
-        }
+    fn note(step: PitchStep, octave: i32, dur: Duration) -> VoiceElement {
+        VoiceElement::Note(Box::new(Note::new(Pitch::new(step, octave), dur)))
     }
 
-    fn array_from(music: Music, resolution: u16) -> NoteArray {
-        to_note_array(&MusicDocument::new(music), resolution)
+    fn array_from(elems: Vec<VoiceElement>, resolution: u16) -> NoteArray {
+        let mut m = Measure::new(1);
+        let mut v = Voice::new(1);
+        v.elements = elems;
+        m.voices.push(v);
+        let mut p = Part::new("P1");
+        p.measures.push(m);
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+        to_note_array(&s, resolution)
     }
 
     #[test]
     fn test_single_note_cells() {
-        // C4 (60) quarter at resolution 4 → 4 steps filled in column 60.
-        let arr = array_from(note(PitchStep::C, 4, Duration::quarter()), 4);
+        let arr = array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 4);
         let pr = to_piano_roll(&arr, true);
         assert_eq!(pr.shape(), (4, 128));
         for t in 0..4 {
@@ -163,16 +170,15 @@ mod tests {
 
     #[test]
     fn test_chord_columns() {
-        let m = Music::Chord {
-            pitches: vec![
-                (Pitch::new(PitchStep::C, 4), vec![]),
-                (Pitch::new(PitchStep::E, 4), vec![]),
-                (Pitch::new(PitchStep::G, 4), vec![]),
+        let chord = Chord::new(
+            Duration::half(),
+            vec![
+                Note::new(Pitch::new(PitchStep::C, 4), Duration::half()),
+                Note::new(Pitch::new(PitchStep::E, 4), Duration::half()),
+                Note::new(Pitch::new(PitchStep::G, 4), Duration::half()),
             ],
-            duration: Duration::half(),
-            annotations: vec![],
-        };
-        let arr = array_from(m, 4);
+        );
+        let arr = array_from(vec![VoiceElement::Chord(chord)], 4);
         let pr = to_piano_roll(&arr, true);
         assert_eq!(pr.num_steps, 8);
         for &p in &[60u8, 64, 67] {
@@ -184,29 +190,28 @@ mod tests {
 
     #[test]
     fn test_roundtrip_distinct_pitches_exact() {
-        // Adjacent but distinct pitches round-trip exactly.
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::D, 4, Duration::quarter()),
-            note(PitchStep::E, 4, Duration::half()),
-        ]);
-        let arr = array_from(m, 4);
+        let arr = array_from(
+            vec![
+                note(PitchStep::C, 4, Duration::quarter()),
+                note(PitchStep::D, 4, Duration::quarter()),
+                note(PitchStep::E, 4, Duration::half()),
+            ],
+            4,
+        );
         let pr = to_piano_roll(&arr, true);
         assert_eq!(arr, from_piano_roll(&pr));
     }
 
     #[test]
     fn test_roundtrip_with_gap_exact() {
-        // Two same-pitch notes separated by a rest round-trip exactly.
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            Music::Rest {
-                duration: Duration::quarter(),
-                is_measure_rest: false,
-            },
-            note(PitchStep::C, 4, Duration::quarter()),
-        ]);
-        let arr = array_from(m, 4);
+        let arr = array_from(
+            vec![
+                note(PitchStep::C, 4, Duration::quarter()),
+                VoiceElement::Rest(Rest::new(Duration::quarter())),
+                note(PitchStep::C, 4, Duration::quarter()),
+            ],
+            4,
+        );
         let pr = to_piano_roll(&arr, true);
         let back = from_piano_roll(&pr);
         assert_eq!(back.notes.len(), 2);
@@ -215,12 +220,13 @@ mod tests {
 
     #[test]
     fn test_repeated_same_pitch_merges() {
-        // Documented lossy case: two adjacent C4 quarters merge into one half.
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::C, 4, Duration::quarter()),
-        ]);
-        let arr = array_from(m, 4);
+        let arr = array_from(
+            vec![
+                note(PitchStep::C, 4, Duration::quarter()),
+                note(PitchStep::C, 4, Duration::quarter()),
+            ],
+            4,
+        );
         assert_eq!(arr.notes.len(), 2);
         let back = from_piano_roll(&to_piano_roll(&arr, true));
         assert_eq!(back.notes.len(), 1, "adjacent same-pitch notes merge");
@@ -230,11 +236,10 @@ mod tests {
 
     #[test]
     fn test_binary_mode() {
-        let arr = array_from(note(PitchStep::C, 4, Duration::quarter()), 4);
+        let arr = array_from(vec![note(PitchStep::C, 4, Duration::quarter())], 4);
         let pr = to_piano_roll(&arr, false);
         assert!(!pr.encode_velocity);
         assert_eq!(pr.cell(0, 60), 1, "binary on-cell is 1");
-        // Decode uses the default velocity.
         let back = from_piano_roll(&pr);
         assert_eq!(back.notes.len(), 1);
         assert_eq!(back.notes[0].pitch, 60);
@@ -244,8 +249,7 @@ mod tests {
 
     #[test]
     fn test_note_ending_at_last_step_roundtrips() {
-        // A note that fills the final step must still close (falling edge at T).
-        let arr = array_from(note(PitchStep::C, 4, Duration::whole()), 4);
+        let arr = array_from(vec![note(PitchStep::C, 4, Duration::whole())], 4);
         let pr = to_piano_roll(&arr, true);
         assert_eq!(pr.num_steps, 16);
         let back = from_piano_roll(&pr);

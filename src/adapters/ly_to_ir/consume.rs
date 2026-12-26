@@ -261,12 +261,13 @@ pub(super) fn consume_tremolo(
                 let num_text = state.text(children[*i]).to_string();
                 *i += 1;
                 if let Ok(n) = num_text.parse::<u32>() {
-                    // base_dur denominator: e.g. quarter = 1/4 → denom 4
-                    let base_denom = *base_dur.base.denom() as u32;
+                    // Whole/half/quarter notes have 0 stem beams so `:32` is 3
+                    // strokes (`32 / 4 = 8 = 2^3`); beamed notes (8th, 16th, ...)
+                    // add marks beyond their stem beams.
+                    let eff_denom = (*base_dur.base.denom() as u32).max(4);
                     // `:N` is a duration, as LilyPond reads it: up to 1024.
-                    if n > base_denom && base_denom > 0 && n.is_power_of_two() && n <= 1024 {
-                        let ratio = n / base_denom;
-                        return (ratio as f64).log2() as u8;
+                    if n > eff_denom && n.is_power_of_two() && n <= 1024 {
+                        return (n / eff_denom).trailing_zeros() as u8;
                     }
                 }
             }
@@ -789,8 +790,12 @@ pub(super) fn consume_override(state: &mut WalkState, children: &[Node], mut i: 
         }
     }
 
-    // Check for known Glissando.style overrides
-    if symbols.len() >= 2 && symbols[0] == "Glissando" && symbols[1] == "style" && saw_eq {
+    // Check for known Glissando.style overrides (with or without context prefix)
+    if saw_eq
+        && symbols
+            .windows(2)
+            .any(|w| w[0] == "Glissando" && w[1] == "style")
+    {
         // value is e.g. "#'dashed-line", "#'dotted-line", "#'trill"
         let style = value
             .trim_start_matches("#'")
@@ -891,26 +896,46 @@ pub(super) fn parse_paper_block(state: &mut WalkState, block: Node) {
                     j += 1;
                     continue;
                 }
-                // The value could be an unsigned_integer, a number with \cm suffix,
-                // or a scheme expression like #15.0
-                // Grab the raw text of the remaining tokens on this "line"
-                let raw = state.text(val_node).to_string();
-                // Try to extract a float — strip \cm, \mm, #, etc.
-                let cleaned = raw
-                    .replace("\\cm", "")
-                    .replace("\\mm", "")
-                    .replace("\\in", "")
-                    .trim_start_matches('#')
-                    .trim()
-                    .to_string();
+                // The value could be an unsigned_integer/decimal followed by a
+                // unit (`\cm`, `\mm`, `\in`) or a scheme expression like `#15.0`.
+                let mut raw = state.text(val_node).to_string();
+                let mut unit_scale = 1.0f64;
+                if let Some(next_node) = children.get(j + 1).filter(|n| n.kind() == "escaped_word")
+                {
+                    match state.text(*next_node) {
+                        "\\mm" => {
+                            unit_scale = 0.1;
+                            j += 1;
+                        }
+                        "\\in" => {
+                            unit_scale = 2.54;
+                            j += 1;
+                        }
+                        "\\cm" => {
+                            j += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if raw.contains("\\mm") {
+                    unit_scale = 0.1;
+                    raw = raw.replace("\\mm", "");
+                } else if raw.contains("\\in") {
+                    unit_scale = 2.54;
+                    raw = raw.replace("\\in", "");
+                } else if raw.contains("\\cm") {
+                    raw = raw.replace("\\cm", "");
+                }
+                let cleaned = raw.trim_start_matches('#').trim();
                 if let Ok(v) = cleaned.parse::<f64>() {
+                    let v_cm = v * unit_scale;
                     match key.as_str() {
-                        "paper-height" => layout.page_height = Some(v),
-                        "paper-width" => layout.page_width = Some(v),
-                        "left-margin" => layout.left_margin = Some(v),
-                        "right-margin" => layout.right_margin = Some(v),
-                        "top-margin" => layout.top_margin = Some(v),
-                        "bottom-margin" => layout.bottom_margin = Some(v),
+                        "paper-height" => layout.page_height = Some(v_cm),
+                        "paper-width" => layout.page_width = Some(v_cm),
+                        "left-margin" => layout.left_margin = Some(v_cm),
+                        "right-margin" => layout.right_margin = Some(v_cm),
+                        "top-margin" => layout.top_margin = Some(v_cm),
+                        "bottom-margin" => layout.bottom_margin = Some(v_cm),
                         _ => {
                             if key.contains("system-system-spacing") {
                                 layout.system_distance = Some(v);

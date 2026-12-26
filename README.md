@@ -13,8 +13,7 @@ PyTorch or TensorFlow. The core is written in Rust; you use it from Python or
 from the command line.
 
 > **Preview release (0.x).** Conversion, transforms and the ML pipeline are
-> tested and ready to use. The API can still change before 1.0: notation marks
-> (articulations, ornaments, dynamics) will move from strings to enums.
+> tested and ready to use. The API can still evolve before 1.0.
 
 ## Why lytk
 
@@ -79,11 +78,10 @@ read, and `OSError` when the file cannot be opened.
 Turn a score into arrays:
 
 ```python
-doc = score.to_music_document()
-notes = lytk.to_note_array(doc)        # (N, 4): onset, duration, pitch, velocity
-roll = lytk.to_piano_roll(doc)         # (T, 128)
-events = lytk.to_event_sequence(doc)   # Performance-RNN event codes
-stats = lytk.compute_metrics(doc)      # pitch-class entropy, polyphony, scale consistency, …
+notes = lytk.to_note_array(score)        # (N, 4): onset, duration, pitch, velocity
+roll = lytk.to_piano_roll(score)         # (T, 128)
+events = lytk.to_event_sequence(score)   # Performance-RNN event codes
+stats = lytk.compute_metrics(score)      # pitch-class entropy, polyphony, scale consistency, …
 ```
 
 Each encoder has an inverse (`from_note_array`, …). The arrays are ordinary
@@ -92,7 +90,7 @@ so PyTorch, JAX and CuPy can use them without copying:
 
 ```python
 import torch
-tensor = torch.from_dlpack(lytk.to_piano_roll(doc))   # shares the buffer
+tensor = torch.from_dlpack(lytk.to_piano_roll(score))   # shares the buffer
 ```
 
 Build a dataset from a folder of scores in any mix of formats:

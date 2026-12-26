@@ -5,25 +5,24 @@ what the adapter can parse (import) and emit (export).
 
 ## Format support at a glance
 
-Every format reads/writes through the shared IR, so any input converts to any
-output. The library has two IR layers — Layer 2 (`Score`, measure-based) and
-Layer 1 (`MusicDocument`, the Music tree the ML representations consume).
+Every format reads and writes through one shared IR (`Score`), which all
+transforms, ML representations, metrics, and dataset loaders consume directly.
 
 | Format | Extensions | Import | Export | Notes |
 |---|---|:---:|:---:|---|
-| LilyPond | `.ly` `.ily` | ✅ | ✅ | Score + Music-tree paths; all 12 LilyPond pitch languages |
+| LilyPond | `.ly` `.ily` | ✅ | ✅ | All 12 LilyPond pitch languages |
 | MusicXML | `.xml` `.musicxml` | ✅ | ✅ | The most complete adapter |
 | Compressed MusicXML | `.mxl` | ✅ | ✅ | ZIP handled natively |
-| MIDI | `.mid` `.midi` | ✅ | ✅ | Export plays like LilyPond's MIDI; import is being rebuilt (see below) |
+| MIDI | `.mid` `.midi` | ✅ | ✅ | Export plays like LilyPond's MIDI; quantized import with optional swing |
 | ABC | `.abc` | ✅ | ✅ | ABC 2.1, checked against an independent ABC 2.1 player; overlays across bars not read |
 | Humdrum (`**kern`) | `.krn` | ✅ | ✅ | `**kern` and `**text`; spine rearrangement (`*^`/`*v`) unsupported |
 | MEI | `.mei` | 🔲 | 🔲 | Planned |
 
 **Python:** `from_lilypond` · `from_musicxml` · `from_midi` · `from_abc` ·
-`from_humdrum` (+ `_string` variants) → `Score`; `to_lilypond` · `to_musicxml` ·
-`to_midi` · `to_abc` · `to_humdrum` ← `Score`. ML representations (`to_note_array`, `to_piano_roll`,
-`to_event_sequence`, `compute_metrics`) operate on a `MusicDocument`
-(`score.to_music_document()`).
+`from_humdrum` (+ `_string` / `_bytes` variants) → `Score`; `to_lilypond` ·
+`to_musicxml` · `to_midi` · `to_abc` · `to_humdrum` ← `Score`. ML
+representations (`to_note_array`, `to_piano_roll`, `to_event_sequence`,
+`compute_metrics`, `pitch_in_scale_rate`) operate directly on `Score`.
 
 ## What survives a conversion, measured
 
@@ -262,7 +261,7 @@ Scheme parenthesis, 499 have one.
 
 | Feature | Status | Notes |
 |---|---|---|
-| `\version` | ✅ | `2.24.0`, the syntax lytk writes, whatever the score was read from; `version=` on `to_lilypond`/`to_lilypond_music` writes another |
+| `\version` | ✅ | `2.24.0`, the syntax lytk writes, whatever the score was read from; `version=` on `to_lilypond` writes another |
 | Notes with pitch | ✅ | All 12 languages, in the spelling LilyPond uses; relative/absolute |
 | Rests (r, R, s) | ✅ | |
 | Chords (`< >`) | ✅ | With arpeggio support |

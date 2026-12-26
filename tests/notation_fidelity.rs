@@ -25,7 +25,7 @@ use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
 use _core::adapters::ly_to_ir::LyToIrAdapter;
 use _core::adapters::midi_to_ir::MidiToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::score::Score;
 
 use std::path::PathBuf;
@@ -208,15 +208,13 @@ fn notation_fidelity_scoreboard() {
         record(&mut xml_ly, name, &before, a.as_ref());
 
         let a = after(&|| {
-            let doc = _core::ir::lift::lift_to_music(score);
-            let out = IrToAbcAdapter::new().convert_music(&doc).ok()?;
+            let out = IrToAbcAdapter::new().convert(score).ok()?;
             AbcToIrAdapter::new().convert_str(&out).ok()
         });
         record(&mut xml_abc, name, &before, a.as_ref());
 
         let a = after(&|| {
-            let doc = _core::ir::lift::lift_to_music(score);
-            let out = IrToHumdrumAdapter::new().convert_music(&doc).ok()?;
+            let out = IrToHumdrumAdapter::new().convert(score).ok()?;
             HumdrumToIrAdapter::new().convert_str(&out).ok()
         });
         record(
@@ -242,11 +240,10 @@ fn notation_fidelity_scoreboard() {
     }
 
     let (mut ly_ly, mut ly_xml) = (Board::default(), Board::default());
-    for (name, src, score) in &ly_sources() {
+    for (name, _src, score) in &ly_sources() {
         let before = notation_signature(score);
         let a = safe(|| {
-            let doc = LyToIrAdapter::new().convert_str_to_music(src).ok()?;
-            let out = IrToLyAdapter::new().convert_music(&doc).ok()?;
+            let out = IrToLyAdapter::new().convert(score).ok()?;
             LyToIrAdapter::new().convert_str(&out).ok()
         })
         .map(|s| notation_signature(&s));

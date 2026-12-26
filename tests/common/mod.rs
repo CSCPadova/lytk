@@ -15,7 +15,7 @@ use _core::adapters::ir_to_ly::IrToLyAdapter;
 use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
 use _core::adapters::ly_to_ir::LyToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::harmony::chord_steps;
 use _core::ir::note::VoiceElement;
 use _core::ir::score::Score;
@@ -56,14 +56,10 @@ pub fn score_to_ly_score_path(score: &Score) -> String {
     IrToLyAdapter::new().convert(score).expect("Score → LY")
 }
 
-/// LilyPond → LilyPond via the Music-tree path (the path the CLI uses).
+/// LilyPond → LilyPond round-trip via Score.
 pub fn ly_to_ly_music(src: &str) -> String {
-    let doc = LyToIrAdapter::new()
-        .convert_str_to_music(src)
-        .expect("LY → Music");
-    IrToLyAdapter::new()
-        .convert_music(&doc)
-        .expect("Music → LY")
+    let score = ly_to_score(src);
+    score_to_ly_score_path(&score)
 }
 
 pub fn xml_to_score(src: &str) -> Score {
@@ -120,8 +116,7 @@ pub fn pitch_multiset(score: &Score) -> Vec<i32> {
 /// ONSET and DURATION, so it catches corruption (tuplet ratios, grace timing,
 /// tie collapse, bar drift) that an unchanged pitch set would hide.
 pub fn note_signature(score: &Score) -> Vec<(u32, u32, i32)> {
-    let doc = _core::ir::lift::lift_to_music(score);
-    let arr = _core::representations::to_note_array(&doc, 480);
+    let arr = _core::representations::to_note_array(score, 480);
     let mut v: Vec<(u32, u32, i32)> = arr
         .notes
         .iter()

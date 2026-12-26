@@ -58,7 +58,9 @@ pub(super) fn convert_note(mxml_note: &mxml::Note, divisions: i64) -> Option<Not
         if let Some(t) = note_type {
             Duration::dotted(t.length(), dots)
         } else {
-            Duration::from_divisions(dur_val, divisions, dots)
+            // `<duration>` already encodes the full dotted sounding length; do
+            // not pass `dots` again or `actual_duration()` would double-dot it.
+            Duration::from_divisions(dur_val, divisions, 0)
         }
     };
 
@@ -344,7 +346,7 @@ fn parse_notations(notations: &mxml::Notations, note: &mut Note) {
                     .map(convert_above_below)
                     .unwrap_or(Placement::Unspecified);
                 for dyn_content in &dyn_elem.content {
-                    if let Some(sign) = convert_dynamic_type(dyn_content) {
+                    if let Some(sign) = super::direction::dynamic_type(dyn_content) {
                         note.dynamics.push(DynamicMark { sign, placement });
                     }
                 }
@@ -709,24 +711,6 @@ fn convert_technical(tech: &mxml::TechnicalContents) -> Option<(TechnicalType, S
         Fingering(f) => Some((TechnicalType::Fingering, f.content.clone())),
         Fret(f) => Some((TechnicalType::Fret, f.content.0.to_string())),
         StringNumber(s) => Some((TechnicalType::String, s.content.0.to_string())),
-        _ => None,
-    }
-}
-
-fn convert_dynamic_type(dyn_content: &mxml::DynamicsType) -> Option<DynamicType> {
-    use mxml::DynamicsType::*;
-    match dyn_content {
-        Ppp(_) => Some(DynamicType::Ppp),
-        Pp(_) => Some(DynamicType::Pp),
-        P(_) => Some(DynamicType::P),
-        Mp(_) => Some(DynamicType::Mp),
-        Mf(_) => Some(DynamicType::Mf),
-        F(_) => Some(DynamicType::F),
-        Ff(_) => Some(DynamicType::Ff),
-        Fff(_) => Some(DynamicType::Fff),
-        Sf(_) => Some(DynamicType::Sf),
-        Sfz(_) => Some(DynamicType::Sfz),
-        Fp(_) => Some(DynamicType::Fp),
         _ => None,
     }
 }

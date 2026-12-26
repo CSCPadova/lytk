@@ -203,9 +203,11 @@ impl IrToMxmlAdapter {
                     let num = if group.number > 0 && !open.contains(&group.number) {
                         group.number
                     } else {
-                        *auto_group_number += 1;
-                        while open.contains(auto_group_number) {
-                            *auto_group_number += 1;
+                        *auto_group_number = auto_group_number.wrapping_add(1).max(1);
+                        let mut tries = 0u16;
+                        while open.contains(auto_group_number) && tries < 255 {
+                            *auto_group_number = auto_group_number.wrapping_add(1).max(1);
+                            tries += 1;
                         }
                         *auto_group_number
                     };
@@ -404,10 +406,9 @@ impl IrToMxmlAdapter {
     fn build_defaults(&self, pl: &PageLayout) -> mxml::Defaults {
         // Compute mm-per-tenth from stored staff_size (points), falling back to
         // the standard MusicXML value of 7.056 mm / 40 tenths.
-        let mm_per_tenth = if let Some(ss) = pl.staff_size {
-            ss * 25.4 / (40.0 * 72.27)
-        } else {
-            7.056 / 40.0
+        let mm_per_tenth = match pl.staff_size.filter(|&ss| ss.is_finite() && ss > 0.0) {
+            Some(ss) => ss * 25.4 / (40.0 * 72.27),
+            None => 7.056 / 40.0,
         };
 
         let has_dimensions = pl.page_height.is_some()

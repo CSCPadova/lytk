@@ -28,35 +28,61 @@ fn placement_default_y(placement: Placement) -> Option<f64> {
 }
 
 impl IrToMxmlAdapter {
-    /// Build `Direction` elements for dynamics, wedges, and text directions
-    /// attached directly to a [`Note`] (populated by the LY->IR path).
-    pub(super) fn build_note_direction_elements(&self, note: &Note) -> Vec<mxml::Direction> {
+    /// Build `<direction>` elements for dynamics, wedges, and text directions
+    /// attached directly to a note or rest, preserving placement and staff.
+    pub(super) fn build_element_direction_elements(
+        &self,
+        dynamics: &[crate::ir::articulation::DynamicMark],
+        wedges: &[crate::ir::articulation::Wedge],
+        texts: &[crate::ir::direction::TextDirection],
+        staff: u8,
+    ) -> Vec<mxml::Direction> {
         let mut dirs = Vec::new();
-        for dyn_mark in &note.dynamics {
+        for dyn_mark in dynamics {
+            let placement = match dyn_mark.placement {
+                Placement::Unspecified => Placement::Below,
+                p => p,
+            };
             let dir = Direction {
                 dynamic: Some(dyn_mark.clone()),
-                placement: Placement::Below,
+                placement,
+                staff,
                 ..Direction::default()
             };
             dirs.push(self.build_direction(&dir));
         }
-        for wedge in &note.wedges {
+        for wedge in wedges {
+            let placement = match wedge.placement {
+                Placement::Unspecified => Placement::Below,
+                p => p,
+            };
             let dir = Direction {
                 wedge: Some(wedge.clone()),
-                placement: Placement::Below,
+                placement,
+                staff,
                 ..Direction::default()
             };
             dirs.push(self.build_direction(&dir));
         }
-        for td in &note.text_directions {
+        for td in texts {
             let dir = Direction {
                 text: Some(td.clone()),
                 placement: td.placement,
+                staff,
                 ..Direction::default()
             };
             dirs.push(self.build_direction(&dir));
         }
         dirs
+    }
+
+    pub(super) fn build_note_direction_elements(&self, note: &Note) -> Vec<mxml::Direction> {
+        self.build_element_direction_elements(
+            &note.dynamics,
+            &note.wedges,
+            &note.text_directions,
+            note.staff,
+        )
     }
 
     pub(super) fn build_direction(&self, direction: &Direction) -> mxml::Direction {

@@ -432,6 +432,9 @@ pub(super) fn emit_measures(
                     crate::ir::direction::BarlineType::Final => Some("\\bar \"|.\""),
                     crate::ir::direction::BarlineType::Double => Some("\\bar \"||\""),
                     crate::ir::direction::BarlineType::Dashed => Some("\\bar \"!\""),
+                    crate::ir::direction::BarlineType::Dotted => Some("\\bar \";\""),
+                    crate::ir::direction::BarlineType::Tick => Some("\\bar \"'\""),
+                    crate::ir::direction::BarlineType::Short => Some("\\bar \",\""),
                     crate::ir::direction::BarlineType::RepeatBoth => Some("\\bar \":|.|:\""),
                     _ => None,
                 };
@@ -511,6 +514,9 @@ fn emit_voice_elements(
 
     // Running position in the bar, in wholes (grace notes take none).
     let mut fwd_pos = Frac::from_integer(0);
+    // Index in `tokens` of the most recent non-grace note/chord token (for
+    // `\melismaEnd` and `\afterGrace` wrapping).
+    let mut last_note_token: Option<usize> = None;
 
     // Helper: collect direction strings whose offset matches `pos` and return
     // them concatenated (to append after a note token).
@@ -564,7 +570,7 @@ fn emit_voice_elements(
         // an explicit TupletDisplay tuplet is open (it manages its own braces).
         // An open tuplet ends before an element outside its ratio (a
         // one-element tuplet, `\tuplet 4/2 { r1 } la4`, has no stop mark).
-        let grace = matches!(elem, VoiceElement::Note(n) if n.is_grace);
+        let grace = elem.is_grace();
         if in_tuplet && !grace && element_tuplet_ratio(elem) != open_ratio {
             tokens.push("}".to_string());
             in_tuplet = false;
@@ -667,18 +673,27 @@ fn emit_voice_elements(
                         token = format!("{token}\\melisma");
                         state.in_melisma = true;
                     } else if !note.in_melisma && state.in_melisma {
-                        // \melismaEnd goes on the last melisma note -- patch the previous token
-                        if let Some(prev_token) = tokens.last_mut() {
-                            *prev_token = format!("{prev_token}\\melismaEnd");
+                        // \melismaEnd goes on the last melisma note -- patch the
+                        // previous note token (or the previous bar's last note).
+                        if let Some(prev_idx) = last_note_token {
+                            tokens[prev_idx].push_str("\\melismaEnd");
+                        } else if let Some(prev_line) = lines.iter_mut().rev().find(|l| {
+                            let t = l.trim();
+                            !t.is_empty() && !t.starts_with('|') && !t.starts_with('\\')
+                        }) {
+                            prev_line.push_str("\\melismaEnd");
                         }
                         state.in_melisma = false;
                     }
                 }
                 state.prev_pitch = Some(note.pitch);
                 fwd_pos += elem.metric_duration();
-                if note.is_grace && !note.after_grace {
+                if note.is_grace && note.after_grace {
+                    push_after_grace(&mut tokens, last_note_token, token);
+                } else if note.is_grace {
                     push_grace(&mut tokens, token);
                 } else {
+                    last_note_token = Some(tokens.len());
                     tokens.push(token);
                 }
             }
@@ -705,13 +720,29 @@ fn emit_voice_elements(
                         }
                     }
                 }
-                let (mut token, last) = chord_to_ly(chord, lang, mode, state.prev_pitch.as_ref());
+                let is_grace = chord.notes.first().is_some_and(|n| n.is_grace);
+                let is_after_grace = chord.notes.first().is_some_and(|n| n.after_grace);
+                let is_slash = chord.notes.first().is_some_and(|n| n.grace_slash);
+                let (mut token, first_pitch) =
+                    chord_to_ly(chord, lang, mode, state.prev_pitch.as_ref());
                 if !dir_suffix.is_empty() {
                     token = format!("{token}{dir_suffix}");
                 }
-                state.prev_pitch = last;
+                state.prev_pitch = first_pitch;
                 fwd_pos += elem.metric_duration();
-                tokens.push(token);
+                if is_grace && is_after_grace {
+                    push_after_grace(&mut tokens, last_note_token, token);
+                } else if is_grace {
+                    let cmd = if is_slash {
+                        "\\slashedGrace"
+                    } else {
+                        "\\grace"
+                    };
+                    push_grace(&mut tokens, format!("{cmd} {token}"));
+                } else {
+                    last_note_token = Some(tokens.len());
+                    tokens.push(token);
+                }
             }
         }
 
@@ -812,6 +843,24 @@ fn push_grace(tokens: &mut Vec<String>, token: String) {
     }
 }
 
+/// Wrap the preceding main note/chord as `\afterGrace <main> { <graces> }`,
+/// merging consecutive after-grace elements into the same `{ … }` group.
+fn push_after_grace(tokens: &mut Vec<String>, main_idx: Option<usize>, grace_body: String) {
+    if let Some(idx) = main_idx.filter(|&i| i < tokens.len()) {
+        if let Some(prefix) = tokens[idx]
+            .strip_suffix(" }")
+            .filter(|s| s.starts_with("\\afterGrace "))
+        {
+            tokens[idx] = format!("{prefix} {grace_body} }}");
+            return;
+        }
+        let main = std::mem::take(&mut tokens[idx]);
+        tokens[idx] = format!("\\afterGrace {main} {{ {grace_body} }}");
+    } else {
+        push_grace(tokens, format!("\\grace {grace_body}"));
+    }
+}
+
 fn note_to_ly(note: &Note, lang: PitchLanguage, mode: PitchMode, prev: Option<&Pitch>) -> String {
     if note.is_grace {
         return grace_note_to_ly(note, lang, mode, prev);
@@ -834,9 +883,8 @@ fn grace_note_to_ly(
     let d = duration_to_ly(&note.duration);
     let attach = attachments_to_ly(note);
     if note.after_grace {
-        // \afterGrace <main-note> { <grace-note> }
-        // The main note is emitted separately; we emit only the grace part.
-        return format!("\\afterGrace {{ {p}{d}{attach} }}");
+        // `push_after_grace` wraps this with the preceding main note.
+        return format!("{p}{d}{attach}");
     }
     // No slur implied: one the source has is written as a slur.
     let cmd = if note.grace_slash {
@@ -893,7 +941,9 @@ pub(super) fn chord_to_ly(
         ""
     };
     let result = format!("<{}>{d}{trem}{attach}{arp}", pitch_strs.join(" "));
-    (result, last_pitch)
+    // In LilyPond relative mode, the pitch following a chord is relative to the
+    // chord's *first* note, not its last.
+    (result, chord.notes.first().map(|n| n.pitch))
 }
 
 pub(super) fn attachments_to_ly(note: &Note) -> String {
