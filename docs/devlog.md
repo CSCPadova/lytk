@@ -3,6 +3,32 @@
 Dated engineering notes, newest first. The release history is in
 [changelog.md](changelog.md).
 
+## 2026-12-26 — 0.7.0: collapsing Layer 1 into one Score IR and full audit
+
+A whole-repo audit verified that Layer 1 (`MusicDocument` / `Music` /
+`Annotation` / `lift` / `lower` / `ir_to_ly/music_emit.rs`) no longer had an
+architectural reason to exist: every reader already parsed into `Score` first
+and only `lift`ed on demand, while `lower` and `music_emit` duplicated bar
+splitting and LilyPond emission. Deleting Layer 1 removed ~3,800 lines of
+duplicate IR/emitter code and eliminated every `Score` ↔ `MusicDocument`
+conversion across Rust, Python bindings, CLI, datasets, and metrics.
+
+Alongside the collapse, the audit fixed confirmed bugs, edge-case panics,
+quadratic paths, and missing features across every subsystem (LilyPond
+`\relative`/tremolos/`\afterGrace`/`\transpose`/flatten caps, MusicXML
+in-place text restoration/part-groups/directions/repeats, MIDI EOF note
+draining, ABC/Humdrum edge cases, `retrograde` pickup metadata, `PathLike` +
+pickling + `pitch="written"|"sounding"` + rich navigation fields in Python,
+`lytk._formats` deduplication, and `lytk.metrics` numerical guards).
+
+Scoreboards after 0.7.0:
+- `LY→LY` note fidelity: **36/36** pitch (base 35), **34/36** onset+dur
+  (base 29); notation: lyrics **2/2** (base 1), dynamics **3/5** (base 2),
+  clefs **18/18** (base 16).
+- `XML→LY` dynamics: **12/15** (base 8); `LY→XML` dynamics: **4/5** (base 2),
+  clefs **18/18** (base 17); `XML→KRN` clefs **112/137** (base 110);
+  `XML→ABC` clefs **109/137** (base 108).
+
 ## 2026-12-07 — 0.6.6: reviewing #25 to #29
 
 Steve Motola's five pull requests (the entries below, down to 2026-11-27's

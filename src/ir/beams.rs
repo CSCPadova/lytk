@@ -391,7 +391,8 @@ fn set_beams(elements: &mut [VoiceElement], group: &[usize], positions: &[Frac])
                 // the group's first note or a note on its own beat, else
                 // back.
                 let own = duration(&elements[group[j]]).base * 2;
-                let on_beat = (positions[group[j]] / own).is_integer();
+                let on_beat =
+                    own > Frac::from_integer(0) && (positions[group[j]] / own).is_integer();
                 let forward = j == 0 || (j < last && on_beat);
                 let hook = if forward {
                     BeamValue::ForwardHook
@@ -831,7 +832,7 @@ mod tests {
         let mut part = Part::new("P1");
         part.staves = 2;
         part.measures.push(m);
-        let mut group = PartGroup::new(crate::ir::music::ContextType::StaffGroup);
+        let mut group = PartGroup::new(crate::ir::score::ContextType::StaffGroup);
         group.children.push(ScoreChild::Part(part));
         let mut score = Score::new();
         score.children.push(ScoreChild::PartGroup(group));

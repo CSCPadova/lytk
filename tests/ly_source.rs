@@ -42,6 +42,9 @@ fn tokens_cover_every_character_of_the_fixtures() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ly");
     let mut files = 0;
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        if entry.path().extension().is_none_or(|e| e != "ly") {
+            continue;
+        }
         let src = std::fs::read_to_string(entry.path()).unwrap();
         assert_eq!(common::token_gap(&src), None, "{}", entry.path().display());
         files += 1;

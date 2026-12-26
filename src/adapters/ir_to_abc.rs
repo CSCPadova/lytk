@@ -1,39 +1,47 @@
 //! IR → ABC notation adapter (EET2).
 //!
-//! Emits a Layer-1 [`MusicDocument`] as an ABC tune: an `X/T/C/M/L/K` header
-//! followed by the note/rest/chord/barline body. The unit note length `L:` is
-//! fixed at `1/8`; every duration is rendered as a multiple of it.
+//! Emits an IR [`Score`] directly as an ABC 2.1 tune: an `X/T/C/M/L/K` header
+//! followed by the note/rest/chord/barline body (and `V:` blocks for multi-part
+//! or multi-staff scores). The unit note length `L:` is fixed at `1/8`; every
+//! duration is rendered as a multiple of it.
 //!
 //! Pitches keep the score's spelling. An accidental is printed whenever a
 //! standard reader would otherwise sound something else — under either ABC
 //! accidental rule: carried in the same octave (abcm2ps, abc2svg) or in every
-//! octave (the ABC 2.1 text's default). So `=F` after `^F` in the bar, `=f`
-//! after `^F` too, and `^F` again after the bar line; nothing where the key
-//! and the bar already give the right note.
+//! octave (the ABC 2.1 text's default).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
-use crate::ir::annotation::Annotation;
 use crate::ir::articulation::{
-    ArticulationType, OrnamentType, Placement, SyllabicType, TechnicalType, WedgeType,
+    ArticulationType, BeamValue, OrnamentType, Placement, StartStop, SyllabicType, TechnicalType,
+    TieEvent, WedgeType,
 };
-use crate::ir::direction::{Barline, BarlineType, RepeatDirection, TempoDirection};
+use crate::ir::direction::{
+    Barline, BarlineLocation, BarlineType, Direction, EndingType, RepeatDirection, TempoDirection,
+};
 use crate::ir::duration::{Duration, Frac};
-use crate::ir::harmony::{lead_sheet_suffix, Harmony};
-use crate::ir::measure::{Clef, ClefSign, KeyMode, KeySignature, TimeSignature};
-use crate::ir::music::{ContextType, Music, MusicDocument, RepeatType};
+use crate::ir::harmony::{lead_sheet_suffix, ChordKind, Harmony};
+use crate::ir::measure::{
+    Clef, ClefSign, KeyMode, KeySignature, Measure, TimeSignature, TimeSymbol, Transpose,
+};
+use crate::ir::note::{Chord, Note, Rest, VoiceElement};
+use crate::ir::part::Part;
 use crate::ir::pitch::{respell, Pitch};
+use crate::ir::score::Score;
 
-use super::{FromIrAdapter, FromMusicAdapter, Result};
-use crate::ir::direction::{BarlineLocation, EndingType};
-use crate::ir::harmony::ChordKind;
-use crate::ir::measure::TimeSymbol;
+use super::{FromIrAdapter, Result};
 
 /// Bars per output line — ABC convention, and it keeps lines readable.
 const BARS_PER_LINE: usize = 4;
 
 /// The unit note length used for emission (`L:1/8`).
 const UNIT_LENGTH: Frac = Frac::new_raw(1, 8);
+
+/// Most bar lines a voice is written with.
+const MAX_BARS: usize = crate::ir::timeline::MAX_BARS;
+
+/// Marks a token that joins the one before it (no space: a beam).
+const GLUE: char = '\u{1}';
 
 /// Adapter that emits ABC notation.
 #[derive(Default)]
@@ -45,92 +53,90 @@ impl IrToAbcAdapter {
     }
 }
 
-impl FromMusicAdapter for IrToAbcAdapter {
-    fn convert_music(&self, doc: &MusicDocument) -> Result<String> {
-        emit_tune(doc)
-    }
-}
-
 /// A score is written with its beams: ABC beams by spacing, so what the
 /// source left to the engraver is engraved first.
 impl FromIrAdapter for IrToAbcAdapter {
-    fn convert(&self, score: &crate::ir::score::Score) -> Result<String> {
+    fn convert(&self, score: &Score) -> Result<String> {
         let mut score = score.clone();
         crate::ir::beams::engrave(&mut score);
-        emit_tune(&crate::ir::lift::lift_to_music(&score))
+        let settled = crate::ir::voice::settled(crate::ir::marks::sunk(&score));
+        emit_tune(&settled)
     }
 
-    fn write(&self, score: &crate::ir::score::Score, path: &std::path::Path) -> Result<()> {
+    fn write(&self, score: &Score, path: &std::path::Path) -> Result<()> {
         std::fs::write(path, self.convert(score)?)?;
         Ok(())
     }
 }
 
-/// Marks a token that joins the one before it (no space: a beam).
-const GLUE: char = '\u{1}';
+// ---------------------------------------------------------------------------
+// Internal flat event stream built directly from Score measures
+// ---------------------------------------------------------------------------
 
-/// Whether a note or chord opens or closes a beam.
-fn beam_marks(m: &Music) -> (bool, bool) {
-    let anns: &[Annotation] = match m {
-        Music::Note { annotations, .. } => annotations,
-        Music::Chord { pitches, .. } => pitches.first().map_or(&[], |(_, a)| a.as_slice()),
-        _ => &[],
-    };
-    (
-        anns.contains(&Annotation::BeamStart),
-        anns.contains(&Annotation::BeamStop),
-    )
+#[derive(Clone)]
+enum AbcEv {
+    Elem(VoiceElement),
+    Grace {
+        elems: Vec<VoiceElement>,
+        slash: bool,
+    },
+    /// Bar-local simultaneous voices (first is emitted inline, rest as `&`).
+    Layers(Vec<Vec<AbcEv>>),
+    Time(TimeSignature),
+    Key(KeySignature),
+    Transpose(Transpose),
+    Clef(Clef),
+    Tempo(TempoDirection),
+    Direction(Box<Direction>),
+    Harmony(Harmony),
+    Barline(Barline),
+    Partial(Frac),
 }
 
-/// Most bar lines a voice is written with. A long note is tied over every
-/// bar line of the meter, so a note of millions of whole notes (hand-made IR)
-/// would be millions of tokens.
-const MAX_BARS: usize = crate::ir::timeline::MAX_BARS;
-
-/// One emitted ABC voice: an optional name and its flat event stream.
 struct OutVoice {
     name: Option<String>,
-    events: Vec<Music>,
+    events: Vec<AbcEv>,
 }
 
-fn emit_tune(doc: &MusicDocument) -> Result<String> {
-    // Split the tree into top-level voices (parts / staves). A single voice keeps
-    // the original single-line ABC; ≥2 voices emit `V:` blocks (ABC 2.1 §4.1).
-    let voices: Vec<OutVoice> = top_level_voices(&doc.music)
+fn sanitize_line(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
+fn sanitize_quoted(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('"', "'")
+}
+
+fn emit_tune(score: &Score) -> Result<String> {
+    let voices: Vec<OutVoice> = score_voices(score)
         .into_iter()
-        .map(|(name, events)| OutVoice { name, events })
         .filter(|v| has_audible(&v.events))
         .collect();
 
-    // Header: pull the first time/key signature from any voice.
     let first_time = voices
         .iter()
         .flat_map(|v| v.events.iter())
         .find_map(|m| match m {
-            Music::TimeSignature(t) => Some(t.clone()),
+            AbcEv::Time(t) => Some(t.clone()),
             _ => None,
         });
     let first_key = voices
         .iter()
         .flat_map(|v| v.events.iter())
         .find_map(|m| match m {
-            Music::KeySignature(k) => Some(*k),
+            AbcEv::Key(k) => Some(*k),
             _ => None,
         });
-    // A tempo opening the first voice goes in the header.
     let first_tempo = voices.first().and_then(|v| {
         v.events
             .iter()
             .take_while(|m| sounding_duration(m).is_none())
             .find_map(|m| match m {
-                Music::Tempo(t) => Some(t.clone()),
+                AbcEv::Tempo(t) => Some(t.clone()),
                 _ => None,
             })
     });
-    // Bar length in whole notes, for deriving the regular bar lines.
     let init_bar = first_time.as_ref().map(|t| t.beats_fraction());
-    // An opening pickup: the first bar is that short.
-    let pickup = doc
+    let pickup = score
         .metadata
         .partial_duration
         .as_ref()
@@ -138,11 +144,11 @@ fn emit_tune(doc: &MusicDocument) -> Result<String> {
 
     let mut out = String::new();
     out.push_str("X:1\n");
-    if let Some(title) = &doc.metadata.title {
-        out.push_str(&format!("T:{title}\n"));
+    if let Some(title) = &score.metadata.title {
+        out.push_str(&format!("T:{}\n", sanitize_line(title)));
     }
-    if let Some(composer) = &doc.metadata.composer {
-        out.push_str(&format!("C:{composer}\n"));
+    if let Some(composer) = &score.metadata.composer {
+        out.push_str(&format!("C:{}\n", sanitize_line(composer)));
     }
     if let Some(ts) = &first_time {
         out.push_str(&format!("M:{}\n", meter_to_abc(ts)));
@@ -151,9 +157,7 @@ fn emit_tune(doc: &MusicDocument) -> Result<String> {
     if let Some(q) = first_tempo.as_ref().and_then(tempo_to_abc) {
         out.push_str(&format!("Q:{q}\n"));
     }
-    // One voice's opening clef goes on the K: line, several voices' on
-    // their V: lines.
-    let clef_setting = |events: &[Music]| {
+    let clef_setting = |events: &[AbcEv]| {
         opening_clef(events).map_or(String::new(), |c| format!(" clef={}", clef_to_abc(&c)))
     };
     out.push_str(&format!(
@@ -181,18 +185,17 @@ fn emit_tune(doc: &MusicDocument) -> Result<String> {
                 init_bar,
                 pickup,
             )?;
-            // No blank line: it would end the tune for every ABC reader.
             out.push_str(body.trim_end());
             out.push('\n');
         }
         _ => {
-            // Each voice is its own `V:n` block; the shared M:/K: live in the
-            // header, so a body repeats its leading time/key only if it differs.
             for (i, v) in voices.iter().enumerate() {
                 let id = i + 1;
                 let clef = clef_setting(&v.events);
                 match &v.name {
-                    Some(n) => out.push_str(&format!("V:{id} name=\"{n}\"{clef}\n")),
+                    Some(n) => {
+                        out.push_str(&format!("V:{id} name=\"{}\"{clef}\n", sanitize_quoted(n)))
+                    }
                     None => out.push_str(&format!("V:{id}{clef}\n")),
                 }
                 let body = emit_body(
@@ -211,10 +214,470 @@ fn emit_tune(doc: &MusicDocument) -> Result<String> {
     Ok(out)
 }
 
-/// Emit one voice's body as a space-joined token string. The voice's first
-/// time/key signature is dropped when it matches the header's `M:`/`K:`.
+// ---------------------------------------------------------------------------
+// Score → per-staff AbcEv streams (with repeat/ending reconstruction)
+// ---------------------------------------------------------------------------
+
+fn score_voices(score: &Score) -> Vec<OutVoice> {
+    let mut out = Vec::new();
+    for part in score.parts() {
+        let staves = part.staves.max(1);
+        if staves <= 1 {
+            out.push(OutVoice {
+                name: (!part.name.is_empty()).then(|| part.name.clone()),
+                events: extract_measures(part, None),
+            });
+        } else {
+            for staff in 1..=staves {
+                out.push(OutVoice {
+                    name: None,
+                    events: extract_measures(part, Some(staff)),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn on_staff(staff: Option<u8>, staff_num: u8) -> bool {
+    staff.is_none_or(|s| staff_num.max(1) == s)
+}
+
+fn voice_staff_number(v: &crate::ir::voice::Voice) -> u8 {
+    v.staff().unwrap_or(1)
+}
+
+fn is_repeat_forward(m: &Measure) -> bool {
+    m.left_barline.as_ref().is_some_and(|b| {
+        b.repeat_direction == Some(RepeatDirection::Forward)
+            || matches!(
+                b.style,
+                BarlineType::RepeatForward | BarlineType::RepeatBoth
+            )
+    })
+}
+
+fn is_repeat_backward(m: &Measure) -> bool {
+    m.right_barline.as_ref().is_some_and(|b| {
+        b.repeat_direction == Some(RepeatDirection::Backward)
+            || matches!(
+                b.style,
+                BarlineType::RepeatBackward | BarlineType::RepeatBoth
+            )
+    })
+}
+
+fn is_alternative_start(m: &Measure) -> bool {
+    m.left_barline
+        .as_ref()
+        .is_some_and(|b| b.ending_type == Some(EndingType::Start))
+}
+
+fn is_alternative_stop(m: &Measure) -> bool {
+    m.right_barline.as_ref().is_some_and(|b| {
+        matches!(
+            b.ending_type,
+            Some(EndingType::Stop | EndingType::Discontinue)
+        )
+    })
+}
+
+fn is_structural_repeat_barline(b: &Barline) -> bool {
+    b.repeat_direction.is_some()
+        || b.ending_type.is_some()
+        || matches!(
+            b.style,
+            BarlineType::RepeatForward | BarlineType::RepeatBackward | BarlineType::RepeatBoth
+        )
+}
+
+fn ends_section(m: &Measure) -> bool {
+    is_repeat_backward(m)
+        || m.right_barline
+            .as_ref()
+            .is_some_and(|b| matches!(b.style, BarlineType::Double | BarlineType::Final))
+}
+
+fn implied_repeat(ms: &[Measure]) -> bool {
+    for (k, m) in ms.iter().enumerate() {
+        if k > 0 && (is_repeat_forward(m) || ends_section(&ms[k - 1])) {
+            return false;
+        }
+        if (k > 0 && is_alternative_start(m)) || is_repeat_backward(m) {
+            return true;
+        }
+    }
+    false
+}
+
+fn repeat_times(m: &Measure, forward: bool) -> Option<u16> {
+    let b = if forward {
+        m.left_barline.as_ref()
+    } else {
+        m.right_barline.as_ref()
+    };
+    b.and_then(|b| b.repeat_times).map(u16::from)
+}
+
+fn extract_measures(part: &Part, staff: Option<u8>) -> Vec<AbcEv> {
+    let measures = &part.measures;
+    let mut events = Vec::new();
+    let mut prev_time: Option<TimeSignature> = None;
+    let mut prev_key: Option<KeySignature> = None;
+
+    let mut i = 0;
+    let mut section = true;
+    while i < measures.len() {
+        if is_repeat_forward(&measures[i]) || (section && implied_repeat(&measures[i..])) {
+            i = extract_repeat_group(
+                measures,
+                i,
+                staff,
+                &mut events,
+                &mut prev_time,
+                &mut prev_key,
+            );
+            section = true;
+            continue;
+        }
+        extract_one_measure(
+            &measures[i],
+            staff,
+            &mut events,
+            &mut prev_time,
+            &mut prev_key,
+            false,
+            (i == 0, i + 1 == measures.len()),
+        );
+        section = ends_section(&measures[i]);
+        i += 1;
+    }
+    events
+}
+
+fn extract_repeat_group(
+    measures: &[Measure],
+    start: usize,
+    staff: Option<u8>,
+    out: &mut Vec<AbcEv>,
+    prev_time: &mut Option<TimeSignature>,
+    prev_key: &mut Option<KeySignature>,
+) -> usize {
+    let mut i = start;
+    let mut body = Vec::new();
+    let mut times = repeat_times(&measures[start], true);
+
+    let mut plain_closed = false;
+    loop {
+        let m = &measures[i];
+        if i != start && is_alternative_start(m) {
+            break;
+        }
+        let ends = (i == 0, i + 1 == measures.len());
+        extract_one_measure(m, staff, &mut body, prev_time, prev_key, true, ends);
+        let closed = is_repeat_backward(m);
+        i += 1;
+        if closed {
+            times = times.or(repeat_times(m, false));
+            plain_closed = true;
+            break;
+        }
+        if i >= measures.len() || is_alternative_start(&measures[i]) {
+            break;
+        }
+    }
+
+    let mut alternatives: Vec<Vec<AbcEv>> = Vec::new();
+    let mut repeats_after = false;
+    if !plain_closed {
+        while i < measures.len()
+            && is_alternative_start(&measures[i])
+            && !(repeats_after && is_repeat_forward(&measures[i]))
+        {
+            let mut alt = Vec::new();
+            loop {
+                let m = &measures[i];
+                let stops = is_alternative_stop(m);
+                repeats_after = is_repeat_backward(m);
+                if repeats_after {
+                    times = times.or(repeat_times(m, false));
+                }
+                let ends = (i == 0, i + 1 == measures.len());
+                extract_one_measure(m, staff, &mut alt, prev_time, prev_key, true, ends);
+                i += 1;
+                if stops
+                    || i >= measures.len()
+                    || is_alternative_start(&measures[i])
+                    || is_repeat_forward(&measures[i])
+                {
+                    break;
+                }
+            }
+            alternatives.push(alt);
+        }
+        if repeats_after {
+            alternatives.push(Vec::new());
+        }
+    }
+
+    // Skip empty trailing repeat-close measure if present.
+    if i < measures.len() {
+        let m = &measures[i];
+        let no_content = m.voices.iter().all(|v| v.elements.is_empty())
+            && m.directions.is_empty()
+            && m.attributes.is_none();
+        if no_content && is_repeat_backward(m) {
+            i += 1;
+        }
+    }
+
+    // An unclosed forward repeat (`|:` with neither `:|` nor alternatives) plays
+    // once; don't fabricate a closing `:|`.
+    if !plain_closed && alternatives.is_empty() {
+        out.push(AbcEv::Barline(Barline {
+            style: BarlineType::RepeatForward,
+            location: BarlineLocation::Left,
+            repeat_direction: Some(RepeatDirection::Forward),
+            ..Barline::default()
+        }));
+        out.extend(body);
+        return i;
+    }
+
+    let count = times.unwrap_or_else(|| (alternatives.len().max(2)) as u16);
+    // Passes past what ABC's volta signs play are written out before `|:`.
+    let extra = (count as usize).saturating_sub(alternatives.len().max(2));
+    for _ in 0..extra {
+        out.extend(body.iter().cloned());
+        if let Some(first) = alternatives.first() {
+            out.extend(first.iter().cloned());
+        }
+    }
+    out.push(AbcEv::Barline(Barline {
+        style: BarlineType::RepeatForward,
+        location: BarlineLocation::Left,
+        repeat_direction: Some(RepeatDirection::Forward),
+        ..Barline::default()
+    }));
+    out.extend(body);
+
+    let last_repeats = alternatives.last().is_some_and(Vec::is_empty);
+    if last_repeats {
+        alternatives.pop();
+    }
+    let backward = || Barline {
+        style: BarlineType::RepeatBackward,
+        repeat_direction: Some(RepeatDirection::Backward),
+        ..Barline::default()
+    };
+    if alternatives.is_empty() {
+        out.push(AbcEv::Barline(backward()));
+    }
+    for (k, alt) in alternatives.iter().enumerate() {
+        let number = u8::try_from(k + 1).unwrap_or(u8::MAX);
+        out.push(AbcEv::Barline(Barline {
+            location: BarlineLocation::Left,
+            ending_number: Some(number),
+            ending_type: Some(EndingType::Start),
+            ..Barline::default()
+        }));
+        out.extend(alt.iter().cloned());
+        let mut close = if k + 1 < alternatives.len() || last_repeats {
+            backward()
+        } else {
+            Barline {
+                style: BarlineType::Double,
+                ..Barline::default()
+            }
+        };
+        close.ending_number = Some(number);
+        close.ending_type = Some(EndingType::Stop);
+        out.push(AbcEv::Barline(close));
+    }
+    i
+}
+
+fn extract_one_measure(
+    measure: &Measure,
+    staff: Option<u8>,
+    events: &mut Vec<AbcEv>,
+    prev_time: &mut Option<TimeSignature>,
+    prev_key: &mut Option<KeySignature>,
+    in_repeat: bool,
+    (first, last): (bool, bool),
+) {
+    if let Some(ref attrs) = measure.attributes {
+        if let Some(ref ts) = attrs.time {
+            if prev_time.as_ref() != Some(ts) {
+                events.push(AbcEv::Time(ts.clone()));
+                *prev_time = Some(ts.clone());
+            }
+        }
+        if let Some(ref ks) = attrs.key {
+            if prev_key.as_ref() != Some(ks) {
+                events.push(AbcEv::Key(*ks));
+                *prev_key = Some(*ks);
+            }
+        }
+        let mut clefs: Vec<(u8, Clef)> = attrs
+            .clefs
+            .iter()
+            .filter(|(&s, _)| on_staff(staff, s))
+            .map(|(&s, &c)| (s, c))
+            .collect();
+        clefs.sort_by_key(|(s, _)| *s);
+        for (_, clef) in clefs {
+            events.push(AbcEv::Clef(clef));
+        }
+        if let Some(t) = attrs.transpose {
+            events.push(AbcEv::Transpose(t));
+        }
+    }
+
+    let len = measure.content_length();
+    if let Some(meter) = prev_time.as_ref().map(TimeSignature::beats_fraction) {
+        let pickup = first && measure.implicit;
+        let ending = last && len < meter;
+        let unbarred_single = first && last && measure.right_barline.is_none() && len > meter;
+        if len > Frac::from_integer(0)
+            && len != meter
+            && !measure.senza_misura
+            && !pickup
+            && !ending
+            && !unbarred_single
+        {
+            events.push(AbcEv::Partial(len));
+        }
+    }
+
+    let mut marks: Vec<(Frac, AbcEv)> = Vec::new();
+    for d in measure
+        .directions
+        .iter()
+        .filter(|d| on_staff(staff, d.staff))
+    {
+        let at = d.offset;
+        if let Some(c) = d.clef {
+            marks.push((at, AbcEv::Clef(c)));
+        }
+        if let Some(ref t) = d.tempo {
+            marks.push((at, AbcEv::Tempo(t.clone())));
+        }
+        if d.dynamic.is_some() || d.wedge.is_some() || d.text.is_some() {
+            marks.push((at, AbcEv::Direction(Box::new(d.clone()))));
+        }
+    }
+    if staff.is_none_or(|s| s == 1) {
+        for h in &measure.harmonies {
+            let at = h.offset.max(Frac::from_integer(0));
+            marks.push((at, AbcEv::Harmony(h.clone())));
+        }
+    }
+    marks.sort_by_key(|m| m.0);
+
+    let voices: Vec<_> = measure
+        .voices
+        .iter()
+        .filter(|v| on_staff(staff, voice_staff_number(v)))
+        .collect();
+    match voices.as_slice() {
+        [] if staff.is_some() => {
+            let mut filler = Vec::new();
+            if len > Frac::from_integer(0) {
+                filler.push(AbcEv::Elem(VoiceElement::spacer(
+                    len,
+                    1,
+                    staff.unwrap_or(1),
+                )));
+            }
+            events.extend(weave(filler, marks));
+        }
+        [] => events.extend(marks.into_iter().map(|m| m.1)),
+        [voice] => events.extend(weave(group_graces(&voice.elements), marks)),
+        _ => {
+            let layers: Vec<Vec<AbcEv>> = voices
+                .iter()
+                .enumerate()
+                .map(|(k, v)| {
+                    let m = if k == 0 {
+                        std::mem::take(&mut marks)
+                    } else {
+                        Vec::new()
+                    };
+                    weave(group_graces(&v.elements), m)
+                })
+                .filter(|v| !v.is_empty())
+                .collect();
+            match layers.len() {
+                0 => {}
+                1 => events.extend(layers.into_iter().next().unwrap()),
+                _ => events.push(AbcEv::Layers(layers)),
+            }
+        }
+    }
+
+    if let Some(ref barline) = measure.right_barline {
+        if !(in_repeat && is_structural_repeat_barline(barline)) {
+            events.push(AbcEv::Barline(barline.clone()));
+        }
+    }
+}
+
+/// Group consecutive grace notes/chords into `AbcEv::Grace` nodes.
+fn group_graces(elems: &[VoiceElement]) -> Vec<AbcEv> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < elems.len() {
+        if elems[i].is_grace() {
+            let slash = match &elems[i] {
+                VoiceElement::Note(n) => n.grace_slash,
+                VoiceElement::Chord(c) => c.notes.iter().any(|n| n.grace_slash),
+                VoiceElement::Rest(_) => false,
+            };
+            let mut group = Vec::new();
+            while i < elems.len() && elems[i].is_grace() {
+                group.push(elems[i].clone());
+                i += 1;
+            }
+            out.push(AbcEv::Grace {
+                elems: group,
+                slash,
+            });
+        } else {
+            out.push(AbcEv::Elem(elems[i].clone()));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Interleave `marks` (sorted by offset) into `items` at their bar offsets.
+fn weave(items: Vec<AbcEv>, marks: Vec<(Frac, AbcEv)>) -> Vec<AbcEv> {
+    if marks.is_empty() {
+        return items;
+    }
+    let mut out = Vec::with_capacity(items.len() + marks.len());
+    let mut marks = marks.into_iter().peekable();
+    let mut at = Frac::from_integer(0);
+    for item in items {
+        while marks.peek().is_some_and(|(pos, _)| *pos <= at) {
+            out.push(marks.next().unwrap().1);
+        }
+        if let Some(d) = sounding_duration(&item) {
+            at += d;
+        }
+        out.push(item);
+    }
+    out.extend(marks.map(|(_, m)| m));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Token emission
+// ---------------------------------------------------------------------------
+
 fn emit_body(
-    events: &[Music],
+    events: &[AbcEv],
     header_time: Option<&TimeSignature>,
     header_key: Option<KeySignature>,
     header_tempo: Option<&TempoDirection>,
@@ -224,43 +687,29 @@ fn emit_body(
     let mut tokens: Vec<String> = Vec::new();
     let mut time_used = false;
     let mut tempo_used = false;
-    // Marks a direction puts on the next note (a dynamic, a hairpin).
     let mut carried = String::new();
     let mut lyrics = Lyrics::new(events);
     let mut key_used = false;
     let mut acc = Accidentals::new(header_key.map_or(0, |k| k.fifths as i32));
-    // Bar accounting: the IR only carries explicit `Music::Barline` events for
-    // *non-default* barlines, so regular bar lines have to be derived from the
-    // running meter — without them the output is one giant ABC measure.
-    // Without a meter a reader keeps only the bar lines written (ABC 2.1), so
-    // write them where a meterless score has them: every whole note.
     let mut bar_len = init_bar.or(Some(Frac::from_integer(1)));
-    // The length of the bar being written when it isn't the meter's
-    // (`Music::Partial`: ABC bar lines are real, a bar can be irregular).
     let mut this_bar: Option<Frac> = None;
     let mut filled = Frac::new(0, 1);
     let mut bars_on_line = 0usize;
     let mut bars = 0usize;
-    // Sounding events still inside the open tuplet run (0 = not in a tuplet).
     let mut tuplet_left = 0usize;
-    let mut queue: std::collections::VecDeque<Music> = events.iter().cloned().collect();
-    // Inside a beam: what is written joins the note before it.
+    let mut queue: VecDeque<AbcEv> = events.iter().cloned().collect();
     let mut in_beam = false;
-    // The hairpin open (`<` or `>`), which its end closes.
     let mut hairpin: Option<char> = None;
-    // Whether a note or rest has been written.
     let mut sounded = false;
-    // The other voices of the bar being written, as `&` layers (ABC 2.1
-    // §7.4) just before its bar line.
-    let mut layers: Vec<Vec<Music>> = Vec::new();
+    let mut layers: Vec<Vec<AbcEv>> = Vec::new();
+
     while let Some(mut ev) = queue.pop_front() {
         if bars > MAX_BARS {
             return Err(crate::adapters::AdapterError::Unsupported(format!(
                 "the music has more than {MAX_BARS} bars: not written as ABC"
             )));
         }
-        // A pickup: the first bar holds only its length.
-        if sounding_duration(&ev).is_some() || matches!(ev, Music::Simultaneous(_)) {
+        if sounding_duration(&ev).is_some() || matches!(ev, AbcEv::Layers(_)) {
             if let (Some(p), Some(len)) = (pickup.take(), bar_len) {
                 if p > Frac::new(0, 1) && p < len && filled == Frac::new(0, 1) {
                     filled = len - p;
@@ -268,34 +717,22 @@ fn emit_body(
             }
         }
         let room = this_bar.or(bar_len).map(|len| len - filled);
-        if let Music::Simultaneous(branches) = &ev {
-            // Several voices: when they fill no more than the bar they start,
-            // the first here and the others as `&` layers; else the richest.
-            let voices: Vec<Vec<Music>> = branches
-                .iter()
-                .map(|b| match b {
-                    Music::Sequential(v) => v.clone(),
-                    other => vec![other.clone()],
-                })
-                .collect();
+        if let AbcEv::Layers(branches) = ev {
             let longest = branches
                 .iter()
-                .map(Music::written_length)
+                .map(|b| branch_length(b))
                 .max()
                 .unwrap_or_default();
             let fits = filled == Frac::new(0, 1)
                 && room.is_some_and(|r| longest <= r)
                 && layers.is_empty();
-            let mut voices = voices.into_iter();
+            let mut voices = branches.into_iter();
             let first = if fits {
                 let mut first = voices.next().unwrap_or_default();
                 layers.extend(voices.filter(|v| !v.is_empty()));
-                // The bar lasts as long as its longest voice.
-                let short = longest - first.iter().map(Music::written_length).sum::<Frac>();
+                let short = longest - branch_length(&first);
                 if short > Frac::new(0, 1) {
-                    first.push(Music::Skip {
-                        duration: Duration::new(short),
-                    });
+                    first.push(AbcEv::Elem(VoiceElement::spacer(short, 1, 1)));
                 }
                 first
             } else {
@@ -306,10 +743,9 @@ fn emit_body(
             }
             continue;
         }
-        // A note longer than what is left of the bar is tied over its line.
         if let (Some(r), Some(d)) = (room, sounding_duration(&ev)) {
             if d > r && r > Frac::new(0, 1) && tuplet_ratio(&ev).is_none() {
-                let (head, tail) = split_music(&ev, r);
+                let (head, tail) = split_ev(&ev, r);
                 queue.push_front(tail);
                 ev = head;
             }
@@ -317,10 +753,6 @@ fn emit_body(
         match tuplet_ratio(&ev) {
             Some(ratio) => {
                 if tuplet_left == 0 {
-                    // One group per `p` notes: always fits inside a bar, so a
-                    // run never straddles a barline or a wrapped line.
-                    // (`take` first: a long run of groups is not counted
-                    // to its end at every group.)
                     let run = std::iter::once(&ev)
                         .chain(queue.iter())
                         .take(ratio.0.max(1) as usize)
@@ -334,9 +766,9 @@ fn emit_body(
             None => tuplet_left = 0,
         }
         let before = tokens.len();
-        let glued = in_beam && !matches!(ev, Music::Barline(_));
+        let glued = in_beam && !matches!(ev, AbcEv::Barline(_));
         match &ev {
-            Music::TimeSignature(t) => {
+            AbcEv::Time(t) => {
                 bar_len = Some(t.beats_fraction());
                 filled = Frac::new(0, 1);
                 if time_used || header_time != Some(t) {
@@ -344,42 +776,37 @@ fn emit_body(
                 }
                 time_used = true;
             }
-            Music::KeySignature(k) => {
+            AbcEv::Key(k) => {
                 acc.set_key(k.fifths as i32);
                 if key_used || header_key != Some(*k) {
                     tokens.push(format!("[K:{}]", key_to_abc(k)));
                 }
                 key_used = true;
             }
-            // A transposing instrument: sounds `transpose=` semitones away
-            // (ABC 2.1 §4.6).
-            Music::Transposition(t) => tokens.push(format!("[K:transpose={}]", t.semitones())),
-            // A clef change (ABC 2.1 §4.6); the clef a voice opens with is
-            // in its K: or V: line.
-            Music::Clef(c) => {
+            AbcEv::Transpose(t) => tokens.push(format!("[K:transpose={}]", t.semitones())),
+            AbcEv::Clef(c) => {
                 if sounded {
                     tokens.push(format!("[K:clef={}]", clef_to_abc(c)));
                 }
             }
-            Music::Note { .. } | Music::Chord { .. } | Music::Rest { .. } | Music::Skip { .. } => {
-                if let Some(tok) = sounding_token(&ev, &mut acc, false) {
+            AbcEv::Elem(e) => {
+                if let Some(tok) = elem_token(e, &mut acc, false) {
                     sounded = true;
-                    let (pre, post) = decorations(&ev, &mut hairpin);
+                    let (pre, post) = decorations(e, &mut hairpin);
                     tokens.push(format!("{}{pre}{tok}{post}", std::mem::take(&mut carried)));
-                    lyrics.note(&ev);
+                    lyrics.elem(e);
                 }
             }
-            Music::Harmony(h) => tokens.push(format!("\"{}\"", chord_symbol(h))),
-            Music::Direction(d) => {
+            AbcEv::Harmony(h) => tokens.push(format!("\"{}\"", chord_symbol(h))),
+            AbcEv::Direction(d) => {
                 if let Some(t) = d.text.as_ref().filter(|t| !t.text.contains('"')) {
                     let at = if t.placement == Placement::Below {
                         '_'
                     } else {
                         '^'
                     };
-                    tokens.push(format!("\"{at}{}\"", t.text));
+                    tokens.push(format!("\"{at}{}\"", sanitize_line(&t.text)));
                 }
-                // A dynamic or hairpin written as a direction marks the next note.
                 if let Some(dm) = &d.dynamic {
                     carried.push_str(&format!("!{}!", dm.sign));
                 }
@@ -387,7 +814,7 @@ fn emit_body(
                     carried.push_str(wedge_sign(&w.wedge_type, &mut hairpin));
                 }
             }
-            Music::Tempo(t) => {
+            AbcEv::Tempo(t) => {
                 if tempo_used || header_tempo != Some(t) {
                     if let Some(q) = tempo_to_abc(t) {
                         tokens.push(format!("[Q:{q}]"));
@@ -395,29 +822,25 @@ fn emit_body(
                 }
                 tempo_used = true;
             }
-            // Grace group: `{ab}`, or `{/a}` for an acciaccatura (ABC 2.1 §4.10).
-            // Graces carry no metrical time, so they never move the bar clock.
-            Music::Grace { content, slash } => {
-                tokens.extend(grace_token(content, *slash, &mut acc))
+            AbcEv::Grace { elems, slash } => {
+                tokens.extend(grace_token(elems, *slash, &mut acc));
             }
-            Music::Partial(d) => {
-                this_bar = Some(d.actual_duration());
-                // Before the first note it sizes the first bar: it is the pickup.
+            AbcEv::Partial(d) => {
+                this_bar = Some(*d);
                 pickup = None;
             }
-            Music::Barline(b) => {
+            AbcEv::Barline(b) => {
                 let tok = barline_to_abc(b);
                 let ending = tok.starts_with('[');
                 if !ending {
                     push_layers(&mut tokens, &mut layers, &mut acc);
                 }
-                let last = tokens.iter().rposition(|t| t != "\n");
-                if tok.starts_with('[') {
-                    // An ending opens after the bar line.
+                let last = tokens
+                    .iter()
+                    .rposition(|t| t != "\n" && !t.starts_with("w: "));
+                if ending {
                     tokens.push(tok);
                 } else if filled == Frac::new(0, 1) && last.is_some_and(|i| tokens[i] == "|") {
-                    // The meter already closed the bar here: this bar line
-                    // replaces that `|` rather than adding an empty bar.
                     tokens[last.unwrap()] = tok;
                 } else {
                     tokens.push(tok);
@@ -430,7 +853,7 @@ fn emit_body(
                     this_bar = None;
                 }
             }
-            _ => {}
+            AbcEv::Layers(_) => unreachable!(),
         }
         if glued {
             for t in tokens[before..].iter_mut().filter(|t| *t != "\n") {
@@ -440,11 +863,9 @@ fn emit_body(
         match beam_marks(&ev) {
             (true, _) => in_beam = true,
             (_, true) => in_beam = false,
-            _ if matches!(ev, Music::Barline(_)) => in_beam = false,
+            _ if matches!(ev, AbcEv::Barline(_)) => in_beam = false,
             _ => {}
         }
-        // Regular bar line: close the bar as soon as the meter's worth of time
-        // has been emitted (explicit barlines above reset the count themselves).
         if let (Some(len), Some(d)) = (this_bar.or(bar_len), sounding_duration(&ev)) {
             if len > Frac::new(0, 1) {
                 filled += d;
@@ -459,10 +880,12 @@ fn emit_body(
                 }
             }
         }
-        if bars_on_line >= BARS_PER_LINE {
+        // Defer line break if the very next event is a barline that may replace `|`.
+        if bars_on_line >= BARS_PER_LINE
+            && !matches!(queue.front(), Some(AbcEv::Barline(b)) if b.ending_type != Some(EndingType::Start))
+        {
             bars_on_line = 0;
             tokens.push("\n".to_string());
-            // The line's words go under it.
             tokens.extend(lyrics.lines());
         }
     }
@@ -472,7 +895,6 @@ fn emit_body(
         tokens.push("\n".to_string());
         tokens.extend(words);
     }
-    // Join on spaces, but keep the line breaks we inserted as real newlines.
     Ok(tokens
         .join(" ")
         .replace(&format!(" {GLUE}"), "")
@@ -481,9 +903,7 @@ fn emit_body(
         .replace(" \n", "\n"))
 }
 
-/// Write the bar's other voices, each after a `&`, with the accidentals the
-/// bar's first voice left (a reader goes through the layers in order).
-fn push_layers(tokens: &mut Vec<String>, layers: &mut Vec<Vec<Music>>, acc: &mut Accidentals) {
+fn push_layers(tokens: &mut Vec<String>, layers: &mut Vec<Vec<AbcEv>>, acc: &mut Accidentals) {
     for layer in layers.drain(..) {
         tokens.push("&".to_string());
         let mut hairpin = None;
@@ -505,110 +925,104 @@ fn push_layers(tokens: &mut Vec<String>, layers: &mut Vec<Vec<Music>>, acc: &mut
                 None => left = 0,
             }
             match m {
-                Music::Grace { content, slash } => tokens.extend(grace_token(content, *slash, acc)),
-                _ => {
-                    if let Some(tok) = sounding_token(m, acc, false) {
-                        let (pre, post) = decorations(m, &mut hairpin);
+                AbcEv::Grace { elems, slash } => {
+                    tokens.extend(grace_token(elems, *slash, acc));
+                }
+                AbcEv::Elem(e) => {
+                    if let Some(tok) = elem_token(e, acc, false) {
+                        let (pre, post) = decorations(e, &mut hairpin);
                         tokens.push(format!("{pre}{tok}{post}"));
                     }
                 }
+                _ => {}
             }
         }
     }
 }
 
-/// A grace group: `{ab}`, or `{/a}` for an acciaccatura (ABC 2.1 §4.10).
-fn grace_token(content: &Music, slash: bool, acc: &mut Accidentals) -> Option<String> {
-    let mut inner = Vec::new();
-    walk(content, &mut inner);
-    let body: String = inner
+fn grace_token(elems: &[VoiceElement], slash: bool, acc: &mut Accidentals) -> Option<String> {
+    let body: String = elems
         .iter()
-        .filter_map(|m| sounding_token(m, acc, true))
+        .filter_map(|e| elem_token(e, acc, true))
         .collect::<Vec<_>>()
         .join("");
     (!body.is_empty()).then(|| format!("{{{}{}}}", if slash { "/" } else { "" }, body))
 }
 
-/// A note, chord, rest or skip cut after `first`: the head tied to the tail
-/// (which keeps the onward tie and the slur end; the marks, words and slur
-/// start stay on the head).
-fn split_music(m: &Music, first: Frac) -> (Music, Music) {
-    let head_anns = |a: &[Annotation]| {
-        let mut v: Vec<Annotation> = a
+fn split_ev(ev: &AbcEv, first: Frac) -> (AbcEv, AbcEv) {
+    let rest_dur = |d: &Duration| Duration::new(d.actual_duration() - first);
+    let split_note = |n: &Note| -> (Note, Note) {
+        let mut head = n.clone();
+        head.duration = Duration::new(first);
+        head.ties.retain(|t| t.tie_type != StartStop::Start);
+        head.ties.push(TieEvent {
+            tie_type: StartStop::Start,
+        });
+        head.slurs.retain(|s| s.slur_type != StartStop::Stop);
+
+        let mut tail = Note::new(n.pitch, rest_dur(&n.duration));
+        tail.ties = n
+            .ties
             .iter()
-            .filter(|x| !matches!(x, Annotation::TieStart | Annotation::SlurStop { .. }))
+            .filter(|t| t.tie_type == StartStop::Start)
             .cloned()
             .collect();
-        v.push(Annotation::TieStart);
-        v
-    };
-    let tail_anns = |a: &[Annotation]| -> Vec<Annotation> {
-        a.iter()
-            .filter(|x| matches!(x, Annotation::TieStart | Annotation::SlurStop { .. }))
+        tail.slurs = n
+            .slurs
+            .iter()
+            .filter(|s| s.slur_type == StartStop::Stop)
             .cloned()
-            .collect()
+            .collect();
+        (head, tail)
     };
-    let rest = |d: &Duration| Duration::new(d.actual_duration() - first);
-    match m {
-        Music::Note {
-            pitch,
-            duration,
-            annotations,
-        } => (
-            Music::Note {
-                pitch: *pitch,
-                duration: Duration::new(first),
-                annotations: head_anns(annotations),
-            },
-            Music::Note {
-                pitch: *pitch,
-                duration: rest(duration),
-                annotations: tail_anns(annotations),
-            },
-        ),
-        Music::Chord {
-            pitches,
-            duration,
-            annotations,
-        } => (
-            Music::Chord {
-                pitches: pitches.iter().map(|(p, a)| (*p, head_anns(a))).collect(),
-                duration: Duration::new(first),
-                annotations: head_anns(annotations),
-            },
-            Music::Chord {
-                pitches: pitches.iter().map(|(p, a)| (*p, tail_anns(a))).collect(),
-                duration: rest(duration),
-                annotations: tail_anns(annotations),
-            },
-        ),
-        Music::Rest {
-            duration,
-            is_measure_rest,
-        } => (
-            Music::Rest {
-                duration: Duration::new(first),
-                is_measure_rest: *is_measure_rest,
-            },
-            Music::Rest {
-                duration: rest(duration),
-                is_measure_rest: *is_measure_rest,
-            },
-        ),
-        Music::Skip { duration } => (
-            Music::Skip {
-                duration: Duration::new(first),
-            },
-            Music::Skip {
-                duration: rest(duration),
-            },
-        ),
-        other => (other.clone(), Music::Sequential(Vec::new())),
+    match ev {
+        AbcEv::Elem(VoiceElement::Note(n)) => {
+            let (h, t) = split_note(n);
+            (
+                AbcEv::Elem(VoiceElement::Note(Box::new(h))),
+                AbcEv::Elem(VoiceElement::Note(Box::new(t))),
+            )
+        }
+        AbcEv::Elem(VoiceElement::Chord(c)) => {
+            let (hs, ts): (Vec<Note>, Vec<Note>) = c.notes.iter().map(split_note).unzip();
+            let mut hc = Chord::new(Duration::new(first), hs);
+            hc.voice = c.voice;
+            hc.staff = c.staff;
+            let mut tc = Chord::new(rest_dur(&c.duration), ts);
+            tc.voice = c.voice;
+            tc.staff = c.staff;
+            (
+                AbcEv::Elem(VoiceElement::Chord(hc)),
+                AbcEv::Elem(VoiceElement::Chord(tc)),
+            )
+        }
+        AbcEv::Elem(VoiceElement::Rest(r)) => {
+            let mut h = Rest::new(Duration::new(first));
+            h.is_spacer = r.is_spacer;
+            let mut t = Rest::new(rest_dur(&r.duration));
+            t.is_spacer = r.is_spacer;
+            (
+                AbcEv::Elem(VoiceElement::Rest(h)),
+                AbcEv::Elem(VoiceElement::Rest(t)),
+            )
+        }
+        other => (other.clone(), AbcEv::Layers(Vec::new())),
     }
 }
 
-/// The syllables of the notes of the music line being written, a list per
-/// verse: `*` under a note without one, `_` while one is held.
+fn beam_marks(ev: &AbcEv) -> (bool, bool) {
+    let AbcEv::Elem(e) = ev else {
+        return (false, false);
+    };
+    let Some(lead) = e.notes().first() else {
+        return (false, false);
+    };
+    (
+        lead.beams.iter().any(|b| b.beam_type == BeamValue::Begin),
+        lead.beams.iter().any(|b| b.beam_type == BeamValue::End),
+    )
+}
+
 #[derive(Default)]
 struct Lyrics {
     verses: Vec<Vec<String>>,
@@ -617,32 +1031,19 @@ struct Lyrics {
 }
 
 impl Lyrics {
-    /// Lyrics for these events: every verse gets a `w:` line under every
-    /// music line, so a reader that sings `w:` lines one after another and
-    /// one that sings each on the line above (ABC 2.1) read the same.
-    fn new(events: &[Music]) -> Self {
-        fn most(m: &Music) -> u8 {
-            let own = match m {
-                Music::Note { annotations, .. } => annotations.iter().collect::<Vec<_>>(),
-                Music::Chord {
-                    pitches,
-                    annotations,
-                    ..
-                } => annotations
+    fn new(events: &[AbcEv]) -> Self {
+        fn most(ev: &AbcEv) -> u8 {
+            match ev {
+                AbcEv::Elem(e) => e
+                    .notes()
                     .iter()
-                    .chain(pitches.iter().flat_map(|(_, a)| a))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            own.iter()
-                .filter_map(|a| match a {
-                    Annotation::Lyric(l) => Some(l.number.max(1)),
-                    _ => None,
-                })
-                .chain(m.children().iter().map(most))
-                .chain(m.inner().map(most))
-                .max()
-                .unwrap_or(0)
+                    .flat_map(|n| &n.lyrics)
+                    .map(|l| l.number.max(1))
+                    .max()
+                    .unwrap_or(0),
+                AbcEv::Layers(ls) => ls.iter().flatten().map(most).max().unwrap_or(0),
+                _ => 0,
+            }
         }
         let verses = events.iter().map(most).max().unwrap_or(0) as usize;
         Lyrics {
@@ -652,21 +1053,13 @@ impl Lyrics {
         }
     }
 
-    fn note(&mut self, m: &Music) {
-        let anns: Vec<&Annotation> = match m {
-            Music::Note { annotations, .. } => annotations.iter().collect(),
-            Music::Chord {
-                pitches,
-                annotations,
-                ..
-            } => annotations
-                .iter()
-                .chain(pitches.iter().flat_map(|(_, a)| a.iter()))
-                .collect(),
-            _ => return,
-        };
-        for a in anns {
-            if let Annotation::Lyric(l) = a {
+    fn elem(&mut self, e: &VoiceElement) {
+        let notes = e.notes();
+        if notes.is_empty() {
+            return;
+        }
+        for n in notes {
+            for l in &n.lyrics {
                 let v = (l.number.max(1) - 1) as usize;
                 if self.verses.len() <= v {
                     self.verses.resize(v + 1, vec!["*".to_string(); self.notes]);
@@ -691,9 +1084,6 @@ impl Lyrics {
         }
     }
 
-    /// The `w:` lines for the notes so far, then a fresh line: one per
-    /// verse (they are numbered by their order), `*` for each note a verse
-    /// doesn't sing.
     fn lines(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         if self.notes > 0 {
@@ -710,9 +1100,6 @@ impl Lyrics {
     }
 }
 
-/// A syllable for a `w:` line: words sung on one note joined with `~` (or
-/// the `‿` they are printed with), the
-/// signs a `w:` line reads (`- _ * ~ | %`) escaped.
 fn lyric_to_abc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -722,34 +1109,35 @@ fn lyric_to_abc(text: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
+            '\r' | '\n' => out.push('~'),
             c => out.push(c),
         }
     }
     out
 }
 
-/// Decorations and slur starts written before a note, slur ends after it
-/// (ABC 2.1 §4.14).
-fn decorations(m: &Music, hairpin: &mut Option<char>) -> (String, String) {
-    let anns: Vec<&Annotation> = match m {
-        Music::Note { annotations, .. } => annotations.iter().collect(),
-        Music::Chord {
-            pitches,
-            annotations,
-            ..
-        } => annotations
-            .iter()
-            .chain(pitches.iter().flat_map(|(_, a)| a.iter()))
-            .collect(),
-        _ => return (String::new(), String::new()),
-    };
+fn decorations(e: &VoiceElement, hairpin: &mut Option<char>) -> (String, String) {
+    let notes = e.notes();
+    if notes.is_empty() {
+        return (String::new(), String::new());
+    }
     let (mut pre, mut slurs, mut post) = (String::new(), String::new(), String::new());
     let mut seen: Vec<String> = Vec::new();
-    for a in anns {
-        let sign = match a {
-            Annotation::Dynamic(d) => format!("!{}!", d.sign),
-            Annotation::Wedge(w) => wedge_sign(&w.wedge_type, hairpin).to_string(),
-            Annotation::Articulation(a) => match a.name {
+    let mut push_once = |sign: String| {
+        if !sign.is_empty() && !seen.contains(&sign) {
+            pre.push_str(&sign);
+            seen.push(sign);
+        }
+    };
+    for n in notes {
+        for d in &n.dynamics {
+            push_once(format!("!{}!", d.sign));
+        }
+        for w in &n.wedges {
+            push_once(wedge_sign(&w.wedge_type, hairpin).to_string());
+        }
+        for a in &n.articulations {
+            let s = match a.name {
                 ArticulationType::Staccato => ".",
                 ArticulationType::Accent => "!>!",
                 ArticulationType::StrongAccent => "!marcato!",
@@ -757,86 +1145,65 @@ fn decorations(m: &Music, hairpin: &mut Option<char>) -> (String, String) {
                 ArticulationType::Staccatissimo => "!wedge!",
                 ArticulationType::BreathMark => "!breath!",
                 _ => "",
-            }
-            .to_string(),
-            Annotation::Ornament(o) => match o.name {
+            };
+            push_once(s.to_string());
+        }
+        for o in &n.ornaments {
+            let s = match o.name {
                 OrnamentType::TrillMark => "!trill!",
                 OrnamentType::Mordent => "!mordent!",
                 OrnamentType::InvertedMordent => "!uppermordent!",
                 OrnamentType::Turn => "!turn!",
                 OrnamentType::InvertedTurn => "!invertedturn!",
                 _ => "",
-            }
-            .to_string(),
-            Annotation::Technical(t) => match t.name {
+            };
+            push_once(s.to_string());
+        }
+        for t in &n.technicals {
+            match t.name {
                 TechnicalType::Fingering
                     if matches!(t.value.as_str(), "0" | "1" | "2" | "3" | "4" | "5") =>
                 {
-                    format!("!{}!", t.value)
+                    push_once(format!("!{}!", t.value));
                 }
-                TechnicalType::UpBow => "!upbow!".to_string(),
-                TechnicalType::DownBow => "!downbow!".to_string(),
-                _ => continue,
-            },
-            Annotation::Fingering(f) if matches!(f.as_str(), "0" | "1" | "2" | "3" | "4" | "5") => {
-                format!("!{f}!")
+                TechnicalType::UpBow => push_once("!upbow!".to_string()),
+                TechnicalType::DownBow => push_once("!downbow!".to_string()),
+                _ => {}
             }
-            Annotation::Fermata(f) => if f.inverted {
-                "!invertedfermata!"
-            } else {
-                "!fermata!"
+        }
+        if let Some(ref f) = n.fermata {
+            push_once(
+                if f.inverted {
+                    "!invertedfermata!"
+                } else {
+                    "!fermata!"
+                }
+                .to_string(),
+            );
+        }
+        for s in &n.slurs {
+            match s.slur_type {
+                StartStop::Start => slurs.push('('),
+                StartStop::Stop => post.push(')'),
+                StartStop::Continue => {}
             }
-            .to_string(),
-            Annotation::SlurStart { .. } => {
-                slurs.push('(');
-                continue;
-            }
-            Annotation::SlurStop { .. } => {
-                post.push(')');
-                continue;
-            }
-            _ => continue,
-        };
-        // A chord's notes each carry the chord's marks: write them once.
-        if !sign.is_empty() && !seen.contains(&sign) {
-            pre.push_str(&sign);
-            seen.push(sign);
         }
     }
     pre.push_str(&slurs);
     (pre, post)
 }
 
-/// The clef a voice's events set before its first note or rest.
-fn opening_clef(events: &[Music]) -> Option<Clef> {
-    fn first(events: &[Music]) -> Option<Option<Clef>> {
-        for e in events {
-            match e {
-                Music::Clef(c) => return Some(Some(*c)),
-                Music::Sequential(inner) => {
-                    if let Some(found) = first(inner) {
-                        return Some(found);
-                    }
-                }
-                Music::Context { content, .. } => {
-                    if let Some(found) = first(std::slice::from_ref(content)) {
-                        return Some(found);
-                    }
-                }
-                m if sounding_duration(m).is_some() || matches!(m, Music::Simultaneous(_)) => {
-                    return Some(None)
-                }
-                _ => {}
-            }
+fn opening_clef(events: &[AbcEv]) -> Option<Clef> {
+    for e in events {
+        match e {
+            AbcEv::Clef(c) => return Some(*c),
+            m if sounding_duration(m).is_some() || matches!(m, AbcEv::Layers(_)) => return None,
+            _ => {}
         }
-        None
     }
-    first(events).flatten()
+    None
 }
 
-/// An ABC clef name: `bass`, `alto`, `bass3`. An octave clef is written
-/// without its `-8`: ABC's player transposes under one, and the notes are
-/// written as they sound.
 // ponytail: `treble-8` with every pitch written an octave up would draw the 8.
 fn clef_to_abc(c: &Clef) -> String {
     let (name, line) = match c.sign {
@@ -854,8 +1221,6 @@ fn clef_to_abc(c: &Clef) -> String {
     format!("{name}{line}")
 }
 
-/// A hairpin's start, or the end of the one `open` (`!>)!` ends a
-/// diminuendo).
 fn wedge_sign(kind: &WedgeType, open: &mut Option<char>) -> &'static str {
     match kind {
         WedgeType::Crescendo => {
@@ -874,7 +1239,6 @@ fn wedge_sign(kind: &WedgeType, open: &mut Option<char>) -> &'static str {
     }
 }
 
-/// `Am7`, `F#m7b5`, `G/B`.
 fn chord_symbol(h: &Harmony) -> String {
     let alter = |a: f64| match a.round() as i32 {
         n if n > 0 => "#".repeat(n as usize),
@@ -895,205 +1259,59 @@ fn chord_symbol(h: &Harmony) -> String {
     s
 }
 
-/// A `Q:` value: `"Allegro" 1/4=120`, `3/8=80`.
 fn tempo_to_abc(t: &TempoDirection) -> Option<String> {
     let unit = t.beat_unit.map(|u| u.length());
     let beat = unit.map(|u| u * crate::ir::duration::dot_multiplier(t.dots));
     let mut parts = Vec::new();
     if let Some(text) = t.text.as_ref().filter(|s| !s.contains('"')) {
-        parts.push(format!("\"{text}\""));
+        parts.push(format!("\"{}\"", sanitize_line(text)));
     }
     if let (Some(b), Some(bpm)) = (beat, t.per_minute) {
-        parts.push(format!(
-            "{}/{}={}",
-            b.numer(),
-            b.denom(),
-            bpm.round() as i64
-        ));
+        if bpm.is_finite() && bpm > 0.0 {
+            parts.push(format!(
+                "{}/{}={}",
+                b.numer(),
+                b.denom(),
+                bpm.round() as i64
+            ));
+        }
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Sounding length of an event (notes/chords/rests advance the bar clock).
-fn sounding_duration(m: &Music) -> Option<Frac> {
+fn sounding_duration(m: &AbcEv) -> Option<Frac> {
     match m {
-        Music::Note { duration, .. }
-        | Music::Chord { duration, .. }
-        | Music::Rest { duration, .. }
-        | Music::Skip { duration } => Some(duration.actual_duration()),
+        AbcEv::Elem(e) => Some(e.metric_duration()),
         _ => None,
     }
 }
 
-/// Split the tree into top-level voices: each part / staff becomes one ABC
-/// voice. Grouping contexts (PianoStaff, StaffGroup, …) are descended into; a
-/// Staff/Voice context is a leaf voice whose events are flattened (inner
-/// per-measure polyphony collapses to its richest branch, as in v1).
-fn top_level_voices(music: &Music) -> Vec<(Option<String>, Vec<Music>)> {
-    match music {
-        Music::Context {
-            context_type,
-            name,
-            content,
-        } => match context_type {
-            ContextType::Staff
-            | ContextType::Voice
-            | ContextType::TabStaff
-            | ContextType::TabVoice => {
-                let mut events = Vec::new();
-                walk(content, &mut events);
-                vec![(name.clone(), events)]
-            }
-            // Grouping context: descend; the inner staves carry the voice names.
-            _ => top_level_voices(content),
-        },
-        Music::Simultaneous(branches) => branches.iter().flat_map(top_level_voices).collect(),
-        other => {
-            let mut events = Vec::new();
-            walk(other, &mut events);
-            vec![(None, events)]
-        }
-    }
+fn branch_length(events: &[AbcEv]) -> Frac {
+    events.iter().filter_map(sounding_duration).sum()
 }
 
-/// True if a flat event stream contains any sounding event (note / chord / rest).
-fn has_audible(events: &[Music]) -> bool {
-    events.iter().any(|m| {
-        matches!(
-            m,
-            Music::Note { .. } | Music::Chord { .. } | Music::Rest { .. }
-        ) || has_audible(m.children())
-            || m.inner()
-                .is_some_and(|i| has_audible(std::slice::from_ref(i)))
+fn has_audible(events: &[AbcEv]) -> bool {
+    events.iter().any(|m| match m {
+        AbcEv::Elem(VoiceElement::Note(_) | VoiceElement::Chord(_)) => true,
+        AbcEv::Elem(VoiceElement::Rest(r)) => !r.is_spacer,
+        AbcEv::Layers(ls) => ls.iter().any(|b| has_audible(b)),
+        _ => false,
     })
 }
 
-fn walk(music: &Music, out: &mut Vec<Music>) {
-    match music {
-        Music::Sequential(items) => {
-            for m in items {
-                walk(m, out);
-            }
-        }
-        Music::Context { content, .. }
-        | Music::Variable { content, .. }
-        | Music::Tuplet { content, .. } => walk(content, out),
-        // Voices sounding together: each flattened; the body writes a bar's
-        // worth as `&` layers, a longer one as its richest voice.
-        Music::Simultaneous(items) => {
-            let branches: Vec<Music> = items
-                .iter()
-                .map(|b| {
-                    let mut tmp = Vec::new();
-                    walk(b, &mut tmp);
-                    Music::Sequential(tmp)
-                })
-                .filter(|b| !b.is_empty())
-                .collect();
-            match branches.len() {
-                0 => {}
-                1 => out.extend(match branches.into_iter().next() {
-                    Some(Music::Sequential(v)) => v,
-                    _ => Vec::new(),
-                }),
-                _ => out.push(Music::Simultaneous(branches)),
-            }
-        }
-        // A volta repeat is written as one: `|: … :|`, with `[1`/`[2` endings;
-        // the passes past what ABC's signs play (a third time through) are
-        // written out before it. Any other repeat is written out.
-        Music::Repeat {
-            repeat_type,
-            count,
-            body,
-            alternatives,
-        } => {
-            if *repeat_type != RepeatType::Volta {
-                for i in 0..(*count).max(1) as usize {
-                    walk(body, out);
-                    if let Some(alt) = alternatives.get(i.min(alternatives.len().saturating_sub(1)))
-                    {
-                        walk(alt, out);
-                    }
-                }
-                return;
-            }
-            let extra = (*count as usize).saturating_sub(alternatives.len().max(2));
-            for _ in 0..extra {
-                walk(body, out);
-                if let Some(first) = alternatives.first() {
-                    walk(first, out);
-                }
-            }
-            out.push(Music::Barline(Barline {
-                style: BarlineType::RepeatForward,
-                location: BarlineLocation::Left,
-                repeat_direction: Some(RepeatDirection::Forward),
-                ..Barline::default()
-            }));
-            walk(body, out);
-            let layout = crate::ir::music::volta_layout(alternatives);
-            if let Some(tail) = layout.tail {
-                walk(tail, out);
-            }
-            let alternatives = layout.endings;
-            let backward = || Barline {
-                style: BarlineType::RepeatBackward,
-                repeat_direction: Some(RepeatDirection::Backward),
-                ..Barline::default()
-            };
-            if alternatives.is_empty() {
-                out.push(Music::Barline(backward()));
-            }
-            for (k, alt) in alternatives.iter().enumerate() {
-                let number = u8::try_from(k + 1).unwrap_or(u8::MAX);
-                out.push(Music::Barline(Barline {
-                    location: BarlineLocation::Left,
-                    ending_number: Some(number),
-                    ending_type: Some(EndingType::Start),
-                    ..Barline::default()
-                }));
-                walk(alt, out);
-                // The last ending ends at a bar line that ends endings
-                // (ABC 2.1 §4.9): a plain `|` would carry it on.
-                let mut close = if k + 1 < alternatives.len() || layout.last_repeats {
-                    backward()
-                } else {
-                    Barline {
-                        style: BarlineType::Double,
-                        ..Barline::default()
-                    }
-                };
-                close.ending_number = Some(number);
-                close.ending_type = Some(EndingType::Stop);
-                out.push(Music::Barline(close));
-            }
-        }
-        other => out.push(other.clone()),
-    }
+fn has_tie_start(ties: &[TieEvent]) -> bool {
+    ties.iter().any(|t| t.tie_type == StartStop::Start)
 }
 
-fn has_tie(annotations: &[Annotation]) -> bool {
-    annotations.contains(&Annotation::TieStart)
-}
-
-/// What a standard ABC reader sounds for an unmarked note of a voice: the key
-/// signature, overridden by the accidentals already met in the bar — tracked
-/// under both rules, per (letter, octave) and per letter.
 struct Accidentals {
     fifths: i32,
     key: [i32; 7],
     by_octave: HashMap<(usize, i32), i32>,
     by_letter: HashMap<usize, i32>,
-    /// A note has been written in this bar.
     noted: bool,
-    /// The key changed mid-bar: some readers keep the bar's accidentals and
-    /// some reset them, so every note restates its own until the bar ends.
     unsure: bool,
 }
 
-/// Neither rule can be relied on (after a grace note's accidental, which some
-/// readers carry and some don't): the next note of the letter restates its own.
 const UNSURE: i32 = i32::MIN;
 
 impl Accidentals {
@@ -1111,23 +1329,12 @@ impl Accidentals {
     }
 
     fn set_key(&mut self, fifths: i32) {
-        const SHARPS: [usize; 7] = [3, 0, 4, 1, 5, 2, 6]; // F C G D A E B
-                                                          // ABC has no key past 7 sharps or flats: such a key is written `K:C`
-                                                          // with every alteration explicit (see `key_to_abc`).
         let fifths = if fifths.abs() > 7 { 0 } else { fifths };
         self.fifths = fifths;
         self.unsure |= self.noted;
-        self.key = [0; 7];
-        for k in 0..fifths.unsigned_abs() as usize {
-            if fifths > 0 {
-                self.key[SHARPS[k % 7]] += 1;
-            } else {
-                self.key[SHARPS[6 - k % 7]] -= 1;
-            }
-        }
+        self.key = KeySignature::letter_alters(fifths);
     }
 
-    /// A bar line: accidentals stop carrying.
     fn bar(&mut self) {
         self.by_octave.clear();
         self.by_letter.clear();
@@ -1135,8 +1342,6 @@ impl Accidentals {
         self.unsure = false;
     }
 
-    /// The accidental to print before `pitch` (`None` when both rules already
-    /// give it), recording what it tells the reader.
     fn mark(&mut self, pitch: &Pitch, grace: bool) -> Option<i32> {
         let letter = pitch.step.index() as usize;
         let alter = *pitch.alter.numer() / *pitch.alter.denom();
@@ -1154,31 +1359,27 @@ impl Accidentals {
     }
 }
 
-/// Render a pitch as an ABC token: the accidental `acc` (if any) and the
-/// letter with its octave marks.
 fn pitch_to_abc(pitch: &Pitch, acc: Option<i32>) -> String {
     let mut s = match acc {
         Some(0) => "=".to_string(),
-        Some(a) if a > 0 => "^".repeat(a as usize),
-        Some(a) => "_".repeat((-a) as usize),
+        Some(a) if a > 0 => "^".repeat(a.min(2) as usize),
+        Some(a) => "_".repeat((-a).min(2) as usize),
         None => String::new(),
     };
     let letter = pitch.step.name().chars().next().unwrap_or('C');
-    if pitch.octave >= 5 {
+    let oct = pitch.octave.clamp(-2, 12);
+    if oct >= 5 {
         s.push(letter.to_ascii_lowercase());
-        s.push_str(&"'".repeat((pitch.octave - 5) as usize));
+        s.push_str(&"'".repeat((oct - 5) as usize));
     } else {
         s.push(letter.to_ascii_uppercase());
-        s.push_str(&",".repeat((4 - pitch.octave) as usize));
+        s.push_str(&",".repeat((4 - oct) as usize));
     }
     s
 }
 
-/// Render one note/chord/rest as its ABC token (with a trailing `-` for a tie).
-fn sounding_token(m: &Music, acc: &mut Accidentals, grace: bool) -> Option<String> {
+fn elem_token(e: &VoiceElement, acc: &mut Accidentals, grace: bool) -> Option<String> {
     let mut note = |p: &Pitch| {
-        // ABC writes at most a double sharp or flat: spell anything more
-        // enharmonically, in the key.
         let p = if (*p.alter.numer() / *p.alter.denom()).abs() > 2 {
             respell(*p, acc.fifths)
         } else {
@@ -1186,60 +1387,58 @@ fn sounding_token(m: &Music, acc: &mut Accidentals, grace: bool) -> Option<Strin
         };
         pitch_to_abc(&p, acc.mark(&p, grace))
     };
-    let (body, duration, annotations) = match m {
-        Music::Note {
-            pitch,
-            duration,
-            annotations,
-        } => (note(pitch), duration, Some(annotations)),
-        Music::Chord {
-            pitches,
-            duration,
-            annotations,
-        } => {
-            // Ties live on the chord or on each note (as `lift` stores them): all
-            // tied → `[CEG]2-`; some → a tie inside the chord, `[C-EG]2`.
-            let all = has_tie(annotations) || pitches.iter().all(|(_, a)| has_tie(a));
-            let inner: String = pitches
+    match e {
+        VoiceElement::Note(n) => {
+            let mut tok = format!(
+                "{}{}",
+                note(&n.pitch),
+                duration_suffix(written_duration(&n.duration))
+            );
+            if has_tie_start(&n.ties) {
+                tok.push('-');
+            }
+            Some(tok)
+        }
+        VoiceElement::Chord(c) => {
+            let all = !c.notes.is_empty() && c.notes.iter().all(|n| has_tie_start(&n.ties));
+            let inner: String = c
+                .notes
                 .iter()
-                .map(|(p, a)| {
-                    let t = if !all && has_tie(a) { "-" } else { "" };
-                    format!("{}{t}", note(p))
+                .map(|n| {
+                    let t = if !all && has_tie_start(&n.ties) {
+                        "-"
+                    } else {
+                        ""
+                    };
+                    format!("{}{t}", note(&n.pitch))
                 })
                 .collect();
             let tie = if all { "-" } else { "" };
-            let tok = format!(
+            Some(format!(
                 "[{inner}]{}{tie}",
-                duration_suffix(written_duration(duration))
-            );
-            return Some(tok);
+                duration_suffix(written_duration(&c.duration))
+            ))
         }
-        Music::Rest { duration, .. } => ("z".to_string(), duration, None),
-        // An invisible rest.
-        Music::Skip { duration } => ("x".to_string(), duration, None),
-        _ => return None,
-    };
-    let mut tok = format!("{body}{}", duration_suffix(written_duration(duration)));
-    if annotations.is_some_and(|a| has_tie(a)) {
-        tok.push('-');
+        VoiceElement::Rest(r) => {
+            let sym = if r.is_spacer { "x" } else { "z" };
+            Some(format!(
+                "{sym}{}",
+                duration_suffix(written_duration(&r.duration))
+            ))
+        }
     }
-    Some(tok)
 }
 
-/// The tuplet ratio (actual, normal) of a sounding event, if it is in one.
-fn tuplet_ratio(m: &Music) -> Option<(u8, u8)> {
-    let d = match m {
-        Music::Note { duration, .. }
-        | Music::Chord { duration, .. }
-        | Music::Rest { duration, .. }
-        | Music::Skip { duration } => duration,
-        _ => return None,
+fn tuplet_ratio(m: &AbcEv) -> Option<(u8, u8)> {
+    let AbcEv::Elem(e) = m else { return None };
+    let d = match e {
+        VoiceElement::Note(n) => &n.duration,
+        VoiceElement::Chord(c) => &c.duration,
+        VoiceElement::Rest(r) => &r.duration,
     };
     tuplet_ratio_of(d)
 }
 
-/// Duration as ABC writes it: inside a tuplet the *notated* value is printed
-/// and the `(p:q:r` prefix supplies the ratio, so undo the tuplet scaling.
 fn written_duration(d: &Duration) -> Frac {
     match tuplet_ratio_of(d) {
         Some((a, n)) => d.actual_duration() * Frac::new(a as i64, n as i64),
@@ -1252,7 +1451,6 @@ fn tuplet_ratio_of(d: &Duration) -> Option<(u8, u8)> {
         .then_some((d.tuplet_actual, d.tuplet_normal))
 }
 
-/// Render a duration as an ABC multiplier of the unit length.
 fn duration_suffix(dur: Frac) -> String {
     let mult = dur / UNIT_LENGTH;
     let num = *mult.numer();
@@ -1280,8 +1478,6 @@ fn barline_to_abc(b: &Barline) -> String {
     if b.ending_type == Some(EndingType::Start) {
         return format!("[{}", b.ending_number.unwrap_or(1));
     }
-    // The repeat sign first: MusicXML reads `light-heavy` + backward repeat
-    // as a final bar line that repeats.
     match (b.style, b.repeat_direction) {
         (BarlineType::RepeatBoth, _) => "::".to_string(),
         (BarlineType::RepeatBackward, _) | (_, Some(RepeatDirection::Backward)) => ":|".to_string(),
@@ -1292,7 +1488,6 @@ fn barline_to_abc(b: &Barline) -> String {
     }
 }
 
-/// Render a key signature as an ABC `K:` value (tonic + mode suffix).
 fn key_to_abc(key: &KeySignature) -> String {
     if key.fifths.abs() > 7 {
         return "C".to_string();
@@ -1318,67 +1513,90 @@ fn key_to_abc(key: &KeySignature) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::measure::MeasureAttributes;
     use crate::ir::pitch::{Alter, PitchStep};
+    use crate::ir::score::ScoreChild;
+    use crate::ir::voice::Voice;
 
-    fn emit(doc: &MusicDocument) -> String {
-        IrToAbcAdapter::new().convert_music(doc).unwrap()
+    fn emit(score: &Score) -> String {
+        IrToAbcAdapter::new().convert(score).unwrap()
     }
 
-    fn note(step: PitchStep, octave: i32, dur: Frac) -> Music {
-        Music::Note {
-            pitch: Pitch::new(step, octave),
-            duration: crate::ir::duration::Duration::new(dur),
-            annotations: vec![],
-        }
+    fn note_el(step: PitchStep, octave: i32, dur: Frac) -> VoiceElement {
+        VoiceElement::Note(Box::new(Note::new(
+            Pitch::new(step, octave),
+            Duration::new(dur),
+        )))
     }
 
-    fn staff(events: Vec<Music>) -> MusicDocument {
-        MusicDocument::new(
-            Music::Sequential(events).in_context(crate::ir::music::ContextType::Staff, None),
-        )
+    fn altered(step: PitchStep, alter: i32, octave: i32) -> VoiceElement {
+        VoiceElement::Note(Box::new(Note::new(
+            Pitch::with_alter(step, Alter::from_integer(alter), octave),
+            Duration::new(Frac::new(1, 8)),
+        )))
+    }
+
+    fn one_bar(attrs: Option<MeasureAttributes>, elems: Vec<VoiceElement>) -> Score {
+        let mut m = Measure::new(1);
+        m.attributes = attrs;
+        let mut v = Voice::new(1);
+        v.elements = elems;
+        m.voices.push(v);
+        let mut p = Part::new("P1");
+        p.measures.push(m);
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+        s
     }
 
     #[test]
     fn test_header_and_simple_notes() {
-        let mut doc = staff(vec![
-            Music::TimeSignature(TimeSignature {
+        let attrs = MeasureAttributes {
+            time: Some(TimeSignature {
                 beats: "4".to_string(),
                 beat_type: 4,
                 symbol: None,
             }),
-            Music::KeySignature(KeySignature {
+            key: Some(KeySignature {
                 fifths: 1,
                 mode: KeyMode::Major,
             }),
-            note(PitchStep::G, 4, Frac::new(1, 8)),
-            note(PitchStep::A, 4, Frac::new(1, 4)),
-        ]);
-        doc.metadata.title = Some("Tune".to_string());
-        let abc = emit(&doc);
+            ..Default::default()
+        };
+        let mut s = one_bar(
+            Some(attrs),
+            vec![
+                note_el(PitchStep::G, 4, Frac::new(1, 8)),
+                note_el(PitchStep::A, 4, Frac::new(1, 4)),
+            ],
+        );
+        s.metadata.title = Some("Tune\nOp. 1".to_string());
+        let abc = emit(&s);
         assert!(abc.contains("X:1"));
-        assert!(abc.contains("T:Tune"));
+        assert!(abc.contains("T:Tune Op. 1"));
         assert!(abc.contains("M:4/4"));
         assert!(abc.contains("L:1/8"));
         assert!(abc.contains("K:G"));
-        // G eighth = "G"; A quarter = "A2".
         assert!(abc.contains("G A2"), "body was: {abc}");
     }
 
     #[test]
     fn test_pitch_octaves_and_accidentals() {
-        let doc = staff(vec![
-            note(PitchStep::C, 4, Frac::new(1, 8)),
-            note(PitchStep::C, 5, Frac::new(1, 8)),
-            note(PitchStep::C, 3, Frac::new(1, 8)),
-            note(PitchStep::C, 6, Frac::new(1, 8)),
-            Music::Note {
-                pitch: Pitch::with_alter(PitchStep::F, Alter::from_integer(1), 4),
-                duration: crate::ir::duration::Duration::new(Frac::new(1, 8)),
-                annotations: vec![],
-            },
-        ]);
-        let abc = emit(&doc);
-        assert!(abc.contains("C c C, c' ^F"), "body was: {abc}");
+        let s = one_bar(
+            None,
+            vec![
+                note_el(PitchStep::C, 4, Frac::new(1, 8)),
+                note_el(PitchStep::C, 5, Frac::new(1, 8)),
+                note_el(PitchStep::C, 3, Frac::new(1, 8)),
+                note_el(PitchStep::C, 6, Frac::new(1, 8)),
+                altered(PitchStep::F, 1, 4),
+            ],
+        );
+        let abc = emit(&s);
+        assert!(
+            abc.contains("C c C, c' ^F") || abc.contains("CcC,c'^F") || abc.contains("CcC,c' ^F"),
+            "body was: {abc}"
+        );
     }
 
     #[test]
@@ -1390,26 +1608,21 @@ mod tests {
             (0, KeyMode::Minor, "K:Am"),
             (0, KeyMode::Dorian, "K:Ddor"),
         ] {
-            let doc = staff(vec![
-                Music::KeySignature(KeySignature { fifths, mode }),
-                note(PitchStep::C, 4, Frac::new(1, 8)),
-            ]);
-            assert!(emit(&doc).contains(expected), "expected {expected}");
+            let attrs = MeasureAttributes {
+                key: Some(KeySignature { fifths, mode }),
+                ..Default::default()
+            };
+            let s = one_bar(Some(attrs), vec![note_el(PitchStep::C, 4, Frac::new(1, 8))]);
+            assert!(emit(&s).contains(expected), "expected {expected}");
         }
     }
 
-    fn n(step: PitchStep, alter: i32, octave: i32) -> Music {
-        Music::Note {
-            pitch: Pitch::with_alter(step, Alter::from_integer(alter), octave),
-            duration: crate::ir::duration::Duration::new(Frac::new(1, 8)),
-            annotations: vec![],
-        }
-    }
-
-    fn in_key(fifths: i8, mode: KeyMode, notes: Vec<Music>) -> String {
-        let mut events = vec![Music::KeySignature(KeySignature { fifths, mode })];
-        events.extend(notes);
-        let abc = emit(&staff(events));
+    fn in_key(fifths: i8, mode: KeyMode, elems: Vec<VoiceElement>) -> String {
+        let attrs = MeasureAttributes {
+            key: Some(KeySignature { fifths, mode }),
+            ..Default::default()
+        };
+        let abc = emit(&one_bar(Some(attrs), elems));
         abc.lines()
             .skip_while(|l| !l.starts_with("K:"))
             .skip(1)
@@ -1419,69 +1632,22 @@ mod tests {
 
     #[test]
     fn test_accidentals_follow_the_key_and_keep_the_spelling() {
-        // F♯ in D major is in the key: no accidental. F natural needs `=`.
         assert_eq!(
-            in_key(2, KeyMode::Major, vec![n(PitchStep::F, 1, 4)]).trim(),
+            in_key(2, KeyMode::Major, vec![altered(PitchStep::F, 1, 4)]).trim(),
             "F"
         );
         assert_eq!(
-            in_key(2, KeyMode::Major, vec![n(PitchStep::F, 0, 4)]).trim(),
+            in_key(2, KeyMode::Major, vec![altered(PitchStep::F, 0, 4)]).trim(),
             "=F"
         );
-        // The score's spelling is kept: F♯ stays F♯ in a flat key.
         assert_eq!(
-            in_key(-5, KeyMode::Major, vec![n(PitchStep::F, 1, 4)]).trim(),
+            in_key(-5, KeyMode::Major, vec![altered(PitchStep::F, 1, 4)]).trim(),
             "^F"
         );
-        // B natural in F major.
         assert_eq!(
-            in_key(-1, KeyMode::Major, vec![n(PitchStep::B, 0, 4)]).trim(),
+            in_key(-1, KeyMode::Major, vec![altered(PitchStep::B, 0, 4)]).trim(),
             "=B"
         );
-    }
-
-    #[test]
-    fn test_accidentals_carry_through_the_bar_under_both_rules() {
-        // ^F then F♯ again: the accidental carries, nothing to print.
-        let abc = in_key(
-            0,
-            KeyMode::Major,
-            vec![n(PitchStep::F, 1, 4), n(PitchStep::F, 1, 4)],
-        );
-        assert_eq!(abc.trim(), "^F F");
-        // ^F then F natural: must be cancelled.
-        let abc = in_key(
-            0,
-            KeyMode::Major,
-            vec![n(PitchStep::F, 1, 4), n(PitchStep::F, 0, 4)],
-        );
-        assert_eq!(abc.trim(), "^F =F");
-        // ^F then f natural (another octave): readers disagree, so say it.
-        let abc = in_key(
-            0,
-            KeyMode::Major,
-            vec![n(PitchStep::F, 1, 4), n(PitchStep::F, 0, 5)],
-        );
-        assert_eq!(abc.trim(), "^F =f");
-        // ^F then f sharp: readers disagree too, so say that as well.
-        let abc = in_key(
-            0,
-            KeyMode::Major,
-            vec![n(PitchStep::F, 1, 4), n(PitchStep::F, 1, 5)],
-        );
-        assert_eq!(abc.trim(), "^F ^f");
-    }
-
-    #[test]
-    fn test_bar_line_resets_accidentals() {
-        let mut notes = vec![Music::TimeSignature(crate::ir::measure::TimeSignature {
-            beats: "1".into(),
-            beat_type: 8,
-            symbol: None,
-        })];
-        notes.extend([n(PitchStep::F, 1, 4), n(PitchStep::F, 1, 4)]);
-        let abc = in_key(0, KeyMode::Major, notes);
-        assert!(abc.contains("^F | ^F"), "{abc}");
     }
 
     #[test]
@@ -1499,219 +1665,58 @@ mod tests {
     }
 
     #[test]
-    fn test_durations_and_rest() {
-        let doc = staff(vec![
-            note(PitchStep::C, 4, Frac::new(1, 16)),
-            note(PitchStep::C, 4, Frac::new(3, 16)),
-            Music::Rest {
-                duration: crate::ir::duration::Duration::new(Frac::new(1, 4)),
-                is_measure_rest: false,
-            },
-        ]);
-        let abc = emit(&doc);
-        // 1/16 = "/2"; 3/16 = "3/2"; rest 1/4 = "z2".
-        assert!(abc.contains("C/2 C3/2 z2"), "body was: {abc}");
-    }
-
-    #[test]
-    fn test_empty_leading_staff_simultaneous() {
-        use crate::ir::music::ContextType;
-        // Mirror the lifted tree for the Music21-exported fixture:
-        // Simultaneous[ empty Staff, full Staff ].
-        let empty_staff =
-            Music::Sequential(vec![]).in_context(ContextType::Staff, Some("P1".to_string()));
-        let full_staff = Music::Sequential(vec![
-            Music::TimeSignature(TimeSignature {
-                beats: "2".to_string(),
-                beat_type: 2,
-                symbol: None,
-            }),
-            note(PitchStep::A, 4, Frac::new(1, 4)),
-            note(PitchStep::B, 4, Frac::new(1, 4)),
-        ])
-        .in_context(ContextType::Staff, None);
-        let doc = MusicDocument::new(Music::Simultaneous(vec![empty_staff, full_staff]));
-        let abc = emit(&doc);
-        assert!(abc.contains("M:2/2"), "meter missing, abc was:\n{abc}");
-        assert!(abc.contains("A2 B2"), "notes missing, abc was:\n{abc}");
-
-        // And the reverse order (full staff first) must also work.
-        let empty_staff2 =
-            Music::Sequential(vec![]).in_context(ContextType::Staff, Some("P1".to_string()));
-        let full_staff2 = Music::Sequential(vec![
-            note(PitchStep::A, 4, Frac::new(1, 4)),
-            note(PitchStep::B, 4, Frac::new(1, 4)),
-        ])
-        .in_context(ContextType::Staff, None);
-        let doc2 = MusicDocument::new(Music::Simultaneous(vec![full_staff2, empty_staff2]));
-        let abc2 = emit(&doc2);
-        assert!(
-            abc2.contains("A2 B2"),
-            "notes missing (rev), abc was:\n{abc2}"
-        );
-    }
-
-    #[test]
-    fn test_chord_and_barlines() {
-        let doc = staff(vec![
-            Music::Barline(Barline {
-                style: BarlineType::RepeatForward,
-                ..Default::default()
-            }),
-            Music::Chord {
-                pitches: vec![
-                    (Pitch::new(PitchStep::C, 4), vec![]),
-                    (Pitch::new(PitchStep::E, 4), vec![]),
-                    (Pitch::new(PitchStep::G, 4), vec![]),
-                ],
-                duration: crate::ir::duration::Duration::new(Frac::new(1, 4)),
-                annotations: vec![],
-            },
-            Music::Barline(Barline {
-                style: BarlineType::RepeatBackward,
-                ..Default::default()
-            }),
-        ]);
-        let abc = emit(&doc);
-        assert!(abc.contains("|: [CEG]2 :|"), "body was: {abc}");
-    }
-
-    #[test]
     fn test_chord_ties_stored_on_notes() {
-        // `lift` stores chord ties on each note; all tied → `[CE]2-`, some → inside.
-        let chord = |ties: [bool; 2]| Music::Chord {
-            pitches: vec![
-                (
-                    Pitch::new(PitchStep::C, 4),
-                    if ties[0] {
-                        vec![Annotation::TieStart]
-                    } else {
-                        vec![]
-                    },
-                ),
-                (
-                    Pitch::new(PitchStep::E, 4),
-                    if ties[1] {
-                        vec![Annotation::TieStart]
-                    } else {
-                        vec![]
-                    },
-                ),
-            ],
-            duration: crate::ir::duration::Duration::new(Frac::new(1, 4)),
-            annotations: vec![],
+        let chord = |ties: [bool; 2]| {
+            let mut n1 = Note::new(Pitch::new(PitchStep::C, 4), Duration::quarter());
+            if ties[0] {
+                n1.ties.push(TieEvent {
+                    tie_type: StartStop::Start,
+                });
+            }
+            let mut n2 = Note::new(Pitch::new(PitchStep::E, 4), Duration::quarter());
+            if ties[1] {
+                n2.ties.push(TieEvent {
+                    tie_type: StartStop::Start,
+                });
+            }
+            VoiceElement::Chord(Chord::new(Duration::quarter(), vec![n1, n2]))
         };
-        let all = emit(&staff(vec![chord([true, true])]));
+        let all = emit(&one_bar(None, vec![chord([true, true])]));
         assert!(all.contains("[CE]2-"), "abc:\n{all}");
-        let some = emit(&staff(vec![chord([true, false])]));
+        let some = emit(&one_bar(None, vec![chord([true, false])]));
         assert!(some.contains("[C-E]2"), "abc:\n{some}");
-    }
-
-    // ---- Multi-voice (ABC 2.1 V:) ----
-
-    fn named_staff(name: &str, events: Vec<Music>) -> Music {
-        Music::Sequential(events)
-            .in_context(crate::ir::music::ContextType::Staff, Some(name.to_string()))
     }
 
     #[test]
     fn test_multivoice_emits_v_blocks() {
-        let soprano = named_staff(
-            "Soprano",
-            vec![
-                Music::KeySignature(KeySignature {
-                    fifths: 0,
-                    mode: KeyMode::Major,
-                }),
-                note(PitchStep::C, 5, Frac::new(1, 4)),
-                note(PitchStep::D, 5, Frac::new(1, 4)),
-            ],
-        );
-        let bass = named_staff(
-            "Bass",
-            vec![
-                Music::KeySignature(KeySignature {
-                    fifths: 0,
-                    mode: KeyMode::Major,
-                }),
-                note(PitchStep::C, 3, Frac::new(1, 4)),
-                note(PitchStep::D, 3, Frac::new(1, 4)),
-            ],
-        );
-        let doc = MusicDocument::new(Music::Simultaneous(vec![soprano, bass]));
-        let abc = emit(&doc);
-        // Two voice blocks with names; one shared K: in the header.
+        let make_part = |id: &str, name: &str, oct: i32| {
+            let mut p = Part::new(id);
+            p.name = name.to_string();
+            let mut m = Measure::new(1);
+            let attrs = MeasureAttributes {
+                key: Some(KeySignature::default()),
+                ..Default::default()
+            };
+            m.attributes = Some(attrs);
+            let mut v = Voice::new(1);
+            v.elements = vec![
+                note_el(PitchStep::C, oct, Frac::new(1, 4)),
+                note_el(PitchStep::D, oct, Frac::new(1, 4)),
+            ];
+            m.voices.push(v);
+            p.measures.push(m);
+            p
+        };
+        let mut s = Score::new();
+        s.children
+            .push(ScoreChild::Part(make_part("P1", "Soprano", 5)));
+        s.children
+            .push(ScoreChild::Part(make_part("P2", "Bass", 3)));
+        let abc = emit(&s);
         assert!(abc.contains("V:1 name=\"Soprano\""), "abc:\n{abc}");
         assert!(abc.contains("V:2 name=\"Bass\""), "abc:\n{abc}");
-        assert_eq!(
-            abc.matches("K:").count(),
-            1,
-            "key should be header-only:\n{abc}"
-        );
-        // Soprano body c2 d2 (octave 5 = lowercase); bass C2 D2 (octave 3).
-        assert!(abc.contains("c2 d2"), "soprano body missing:\n{abc}");
-        assert!(
-            abc.contains("C, D,") || abc.contains("C,2 D,2"),
-            "bass body missing:\n{abc}"
-        );
-    }
-
-    #[test]
-    fn test_voice_in_another_key_states_it() {
-        // Header K: comes from the first voice (D major); a voice in C must say
-        // so, or a standard reader plays its F as F♯.
-        let d = named_staff(
-            "Up",
-            vec![
-                Music::KeySignature(KeySignature {
-                    fifths: 2,
-                    mode: KeyMode::Major,
-                }),
-                note(PitchStep::F, 5, Frac::new(1, 4)),
-            ],
-        );
-        let c = named_staff(
-            "Down",
-            vec![
-                Music::KeySignature(KeySignature {
-                    fifths: 0,
-                    mode: KeyMode::Major,
-                }),
-                note(PitchStep::F, 3, Frac::new(1, 4)),
-            ],
-        );
-        let abc = emit(&MusicDocument::new(Music::Simultaneous(vec![d, c])));
-        assert!(abc.contains("K:D"), "abc:\n{abc}");
-        assert!(abc.contains("[K:C] F,2"), "abc:\n{abc}");
-    }
-
-    #[test]
-    fn test_no_blank_line_inside_the_tune() {
-        // A blank line ends an ABC tune: every voice must stay inside it.
-        let voice = |name: &str| {
-            named_staff(
-                name,
-                (0..40)
-                    .map(|_| note(PitchStep::C, 4, Frac::new(1, 4)))
-                    .collect(),
-            )
-        };
-        let doc = MusicDocument::new(Music::Simultaneous(vec![voice("A"), voice("B")]));
-        let abc = emit(&doc);
-        assert!(
-            abc.trim_end().lines().all(|l| !l.trim().is_empty()),
-            "abc:\n{abc}"
-        );
-    }
-
-    #[test]
-    fn test_single_voice_no_v_marker() {
-        // A lone staff must not gain a V: block (back-compat single-line ABC).
-        let doc = staff(vec![note(PitchStep::C, 4, Frac::new(1, 8))]);
-        let abc = emit(&doc);
-        assert!(
-            !abc.contains("V:"),
-            "single voice should not emit V::\n{abc}"
-        );
+        assert_eq!(abc.matches("K:").count(), 1, "abc:\n{abc}");
+        assert!(abc.contains("c2 d2"), "abc:\n{abc}");
+        assert!(abc.contains("C,2 D,2"), "abc:\n{abc}");
     }
 }

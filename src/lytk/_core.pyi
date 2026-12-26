@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any, TypeVar
+import os
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
 
 __version__: str
+
+PathLike = str | os.PathLike[str]
 
 class LytkError(Exception):
     """Base class of the errors lytk raises itself."""
@@ -72,7 +78,7 @@ class Diagnostic:
         ...
 
 class Score:
-    """Opaque handle to a parsed music score."""
+    """Opaque handle to a parsed music score. Picklable and comparable."""
 
     @property
     def title(self) -> str | None: ...
@@ -123,9 +129,11 @@ class Score:
     def from_dict(dict: dict[str, Any]) -> Score:
         """:meth:`from_json` from a dict."""
         ...
-    def to_music_document(self) -> MusicDocument: ...
-    def notes(self, resolution: int = 480) -> list[tuple[int, int, int, int]]:
-        """Notes as ``(onset, duration, pitch, velocity)`` tuples in time steps."""
+    def notes(
+        self, resolution: int = 480, *, pitch: str = "sounding"
+    ) -> list[tuple[int, int, int, int]]:
+        """Notes as ``(onset, duration, pitch, velocity)`` tuples in time steps.
+        Pitches sound as played unless ``pitch="written"``."""
         ...
     def iter_parts(self) -> list[Part]:
         """Structured navigation: parts as typed :class:`Part` objects."""
@@ -134,59 +142,22 @@ class Score:
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
 
-class MusicDocument:
-    """Opaque handle to a parsed music document (Layer 1 Music tree)."""
-
-    @property
-    def title(self) -> str | None: ...
-    @property
-    def composer(self) -> str | None: ...
-    @property
-    def subtitle(self) -> str | None: ...
-    @property
-    def arranger(self) -> str | None: ...
-    @property
-    def language(self) -> str | None: ...
-    @property
-    def diagnostics(self) -> list[Diagnostic]:
-        """What reading LilyPond reported (empty for other sources)."""
-        ...
-    @property
-    def lyricist(self) -> str | None: ...
-    @property
-    def lilypond_version(self) -> LilyPondVersion | None:
-        """As :attr:`Score.lilypond_version`."""
-        ...
-    @property
-    def header(self) -> dict[str, str]:
-        """Every header field, as :attr:`Score.header`."""
-        ...
-    def notes(self, resolution: int = 480) -> list[tuple[int, int, int, int]]:
-        """Notes as ``(onset, duration, pitch, velocity)`` tuples in time steps."""
-        ...
-    def to_json(self) -> str:
-        """The document's IR as JSON, as :meth:`Score.to_json`."""
-        ...
-    @staticmethod
-    def from_json(json: str) -> MusicDocument:
-        """A document from :meth:`to_json`'s JSON, as :meth:`Score.from_json`."""
-        ...
-    def to_score(self) -> Score: ...
-    def __eq__(self, other: object) -> bool: ...
-    def __repr__(self) -> str: ...
-
-# -- Structured note navigation (read-only Layer-2 tree) ---------------------
+# -- Structured note navigation (read-only tree) -----------------------------
 
 class Pitch:
-    """A note's pitch (read-only)."""
+    """A note's pitch (read-only, comparable, hashable)."""
 
     @property
     def step(self) -> str:
         """Diatonic step name, e.g. ``"C"``."""
         ...
     @property
-    def alter(self) -> int:
-        """Chromatic alteration in semitones (1 = sharp, -1 = flat)."""
+    def alter(self) -> float:
+        """Chromatic alteration in semitones (1.0 = sharp, -1.0 = flat, 0.5 = quarter-sharp)."""
+        ...
+    @property
+    def alter_fraction(self) -> tuple[int, int]:
+        """Exact chromatic alteration as ``(numerator, denominator)`` of a semitone."""
         ...
     @property
     def octave(self) -> int: ...
@@ -198,10 +169,12 @@ class Pitch:
     def name(self) -> str:
         """Scientific pitch name, e.g. ``"C#4"``."""
         ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
     def __repr__(self) -> str: ...
 
 class Note:
-    """A single pitched note (read-only)."""
+    """A single pitched note (read-only, comparable)."""
 
     @property
     def pitch(self) -> Pitch: ...
@@ -222,6 +195,20 @@ class Note:
     @property
     def is_grace(self) -> bool: ...
     @property
+    def grace_slash(self) -> bool: ...
+    @property
+    def after_grace(self) -> bool: ...
+    @property
+    def is_cue(self) -> bool: ...
+    @property
+    def tremolo_marks(self) -> int: ...
+    @property
+    def stem_direction(self) -> str | None: ...
+    @property
+    def notehead(self) -> str | None: ...
+    @property
+    def fermata(self) -> str | None: ...
+    @property
     def velocity(self) -> int | None:
         """MIDI velocity the note was played with, when known."""
         ...
@@ -230,7 +217,21 @@ class Note:
         """Tie events: ``"start"`` / ``"stop"`` / ``"continue"``."""
         ...
     @property
+    def slurs(self) -> list[tuple[str, int]]:
+        """Slur events as ``(type, number)`` tuples."""
+        ...
+    @property
     def articulations(self) -> list[str]: ...
+    @property
+    def ornaments(self) -> list[str]: ...
+    @property
+    def technicals(self) -> list[tuple[str, str]]: ...
+    @property
+    def beams(self) -> list[tuple[int, str]]: ...
+    @property
+    def tuplet(self) -> tuple[int, int] | None:
+        """Tuplet ratio ``(actual, normal)`` if scaled, else ``None``."""
+        ...
     @property
     def lyrics(self) -> list[str]: ...
     @property
@@ -240,10 +241,11 @@ class Note:
         ``"end"``), ``extend`` and ``elision`` (words sung on one note, joined
         with ``‿``)."""
         ...
+    def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
 class Rest:
-    """A rest or spacer (read-only)."""
+    """A rest or spacer (read-only, comparable)."""
 
     @property
     def duration(self) -> float: ...
@@ -257,10 +259,11 @@ class Rest:
     def is_measure_rest(self) -> bool: ...
     @property
     def is_spacer(self) -> bool: ...
+    def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
 class Chord:
-    """A chord — notes sounding together (read-only)."""
+    """A chord — notes sounding together (read-only, comparable)."""
 
     @property
     def duration(self) -> float: ...
@@ -273,10 +276,11 @@ class Chord:
     @property
     def notes(self) -> list[Note]: ...
     def __len__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
 class Voice:
-    """A voice within a measure (read-only)."""
+    """A voice within a measure (read-only, comparable)."""
 
     @property
     def number(self) -> int: ...
@@ -287,10 +291,11 @@ class Voice:
         """Every sounding note (chord members flattened)."""
         ...
     def __len__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
 class Measure:
-    """A measure / bar (read-only)."""
+    """A measure / bar (read-only, comparable)."""
 
     @property
     def number(self) -> int: ...
@@ -301,6 +306,8 @@ class Measure:
     @property
     def senza_misura(self) -> bool: ...
     @property
+    def measure_repeat(self) -> int | None: ...
+    @property
     def time_signature(self) -> tuple[str, int, str | None] | None:
         """``(beats, beat_type, symbol)`` if set at this measure, else None."""
         ...
@@ -309,14 +316,27 @@ class Measure:
         """``(fifths, mode)`` if set at this measure, else None."""
         ...
     @property
+    def clefs(self) -> dict[int, tuple[str, int, int]]:
+        """Clefs set at this measure: ``{staff: (sign, line, octave_change)}``."""
+        ...
+    @property
+    def harmonies(self) -> list[dict[str, Any]]:
+        """Chord symbols in this measure."""
+        ...
+    @property
+    def left_barline(self) -> dict[str, Any] | None: ...
+    @property
+    def right_barline(self) -> dict[str, Any] | None: ...
+    @property
     def voices(self) -> list[Voice]: ...
     @property
     def notes(self) -> list[Note]: ...
     def __len__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
 class Part:
-    """An instrument part — a sequence of measures (read-only)."""
+    """An instrument part — a sequence of measures (read-only, comparable)."""
 
     @property
     def name(self) -> str: ...
@@ -329,7 +349,9 @@ class Part:
     @property
     def midi_instrument(self) -> str: ...
     @property
-    def midi_channel(self) -> int: ...
+    def midi_channel(self) -> int:
+        """MIDI channel (1–16, or 0 if unset)."""
+        ...
     @property
     def staves(self) -> int: ...
     @property
@@ -339,16 +361,10 @@ class Part:
         """Every sounding note in the part."""
         ...
     def __len__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
 # -- Adapters ----------------------------------------------------------------
-#
-# Readers (``from_*``, ``Score.from_json``/``from_dict``,
-# ``MusicDocument.from_json``, ``flatten``) raise ParseError (a ValueError)
-# when the input cannot be read, and OSError when a file cannot be opened.
-# ``strict=True`` LilyPond readers raise LilyPondSyntaxError (a ParseError) on
-# errors. Writers (``to_*``) raise ValueError when a score cannot be written,
-# OSError when the file cannot be. Anything may raise InternalError.
 
 class HeaderField:
     """A field of a LilyPond ``\\header`` block (see :func:`header_fields`)."""
@@ -472,26 +488,30 @@ def info(score: Score) -> dict[str, Any]:
     ...
 
 def check_lilypond(
-    text: str, *, semantic: bool = False, include_paths: list[str] | None = None
+    text: str,
+    *,
+    semantic: bool = False,
+    base_dir: PathLike | None = None,
+    include_paths: list[PathLike] | None = None,
 ) -> list[Diagnostic]:
     """Diagnostics of LilyPond text, in source order: the syntax only (fast,
     nothing is read), or with ``semantic=True`` what a reading reports too.
     Never raises for bad input: input too large to read is a ``too-large``
-    error. *include_paths* follows includes as the readers do; an included
-    file that cannot be read raises ``OSError``."""
+    error. *base_dir* and *include_paths* follow includes as the readers do;
+    an included file that cannot be read raises ``OSError``."""
     ...
 
-def from_musicxml(path: str) -> Score: ...
+def from_musicxml(path: PathLike) -> Score: ...
 def from_musicxml_string(xml: str) -> Score: ...
 def from_musicxml_bytes(data: bytes) -> Score:
     """Parse MusicXML or compressed MXL from in-memory bytes."""
     ...
 def from_lilypond(
-    path: str,
+    path: PathLike,
     *,
     language: str | None = None,
     strict: bool = False,
-    include_paths: list[str] | None = None,
+    include_paths: list[PathLike] | None = None,
 ) -> Score:
     """The first movement; ``strict=True`` raises LilyPondSyntaxError on an
     error. The diagnostics are in ``Score.diagnostics`` either way. With
@@ -504,14 +524,14 @@ def from_lilypond_string(
     *,
     language: str | None = None,
     strict: bool = False,
-    include_paths: list[str] | None = None,
+    include_paths: list[PathLike] | None = None,
 ) -> Score: ...
 def from_lilypond_movements(
-    path: str,
+    path: PathLike,
     *,
     language: str | None = None,
     strict: bool = False,
-    include_paths: list[str] | None = None,
+    include_paths: list[PathLike] | None = None,
 ) -> list[Score]:
     """Every movement of a LilyPond file: one score per ``\\score`` block and
     per top-level music expression, each with the file's diagnostics."""
@@ -521,37 +541,13 @@ def from_lilypond_movements_string(
     *,
     language: str | None = None,
     strict: bool = False,
-    include_paths: list[str] | None = None,
+    include_paths: list[PathLike] | None = None,
 ) -> list[Score]:
     """Every movement of LilyPond text, each with the text's diagnostics."""
     ...
-def from_lilypond_music_movements(
-    path: str,
-    *,
-    language: str | None = None,
-    strict: bool = False,
-    include_paths: list[str] | None = None,
-) -> list[MusicDocument]:
-    """Every movement of a LilyPond file as a Music tree, each with the
-    file's diagnostics."""
-    ...
-def from_lilypond_music(
-    path: str,
-    *,
-    language: str | None = None,
-    strict: bool = False,
-    include_paths: list[str] | None = None,
-) -> MusicDocument: ...
-def from_lilypond_music_string(
-    text: str,
-    *,
-    language: str | None = None,
-    strict: bool = False,
-    include_paths: list[str] | None = None,
-) -> MusicDocument: ...
 def to_lilypond(
     score: Score,
-    path: str | None = None,
+    path: PathLike | None = None,
     *,
     language: str | None = None,
     relative: bool | None = None,
@@ -560,21 +556,15 @@ def to_lilypond(
     """*relative*: ``True`` for ``\\relative`` entry, ``False`` for absolute,
     ``None`` for the score's own."""
     ...
-def to_lilypond_music(
-    doc: MusicDocument,
-    path: str | None = None,
-    *,
-    version: LilyPondVersion | str | None = None,
-) -> str: ...
-def to_musicxml(score: Score, path: str | None = None) -> str: ...
+def to_musicxml(score: Score, path: PathLike | None = None) -> str: ...
 def to_mxl_bytes(score: Score) -> bytes:
     """Serialize a score to compressed MusicXML (a ZIP archive)."""
     ...
 def flatten_string(
     text: str,
     *,
-    base_dir: str | None = None,
-    include_paths: list[str] | None = None,
+    base_dir: PathLike | None = None,
+    include_paths: list[PathLike] | None = None,
     add_markers: bool = True,
 ) -> str:
     """Expand the ``\\include`` directives of LilyPond text (relative ones
@@ -583,38 +573,38 @@ def flatten_string(
     as they are), a circular include or an expansion past the bounds."""
     ...
 def flatten(
-    input: str,
-    output: str | None = None,
+    input: PathLike,
+    output: PathLike | None = None,
     *,
-    include_paths: list[str] | None = None,
+    include_paths: list[PathLike] | None = None,
     add_markers: bool = True,
 ) -> str: ...
-def from_abc(path: str) -> Score: ...
+def from_abc(path: PathLike) -> Score: ...
 def from_abc_string(text: str) -> Score: ...
-def from_abc_tunes(path: str) -> list[Score]:
+def from_abc_tunes(path: PathLike) -> list[Score]:
     """Every tune of an ABC file, one score each (``from_abc`` reads the first)."""
+    ...
 def from_abc_tunes_string(text: str) -> list[Score]:
     """Every tune of an ABC string, one score each."""
     ...
-def to_abc(score: Score, path: str | None = None) -> str: ...
-def from_humdrum(path: str) -> Score: ...
+def to_abc(score: Score, path: PathLike | None = None) -> str: ...
+def from_humdrum(path: PathLike) -> Score: ...
 def from_humdrum_string(text: str) -> Score: ...
-def to_humdrum(score: Score, path: str | None = None) -> str: ...
-
-# MIDI (always built in)
+def to_humdrum(score: Score, path: PathLike | None = None) -> str: ...
 def from_midi(
-    path: str, *, quantize: int | None = None, swing: bool | None = None
+    path: PathLike, *, quantize: int | None = None, swing: bool | None = None
 ) -> Score:
     """Parse a Standard MIDI File. ``quantize`` (4, 8, 16 or 32) is the
     shortest plain note value a played file is snapped to; ``swing`` reads
     swung eighths as straight ones marked "Swing" (``True``), never
     (``False``), or when a played file swings (``None``)."""
+    ...
 def from_midi_bytes(
     data: bytes, *, quantize: int | None = None, swing: bool | None = None
 ) -> Score:
     """Parse a Standard MIDI File from in-memory bytes."""
     ...
-def to_midi(score: Score, path: str, *, unfold_repeats: bool = True) -> None:
+def to_midi(score: Score, path: PathLike, *, unfold_repeats: bool = True) -> None:
     """Write a score to a Standard MIDI File, playing repeats out unless
     ``unfold_repeats=False``."""
     ...
@@ -624,30 +614,25 @@ def to_midi_bytes(score: Score, *, unfold_repeats: bool = True) -> bytes:
 
 # -- Transforms --------------------------------------------------------------
 
-_M = TypeVar("_M", Score, MusicDocument)
-
-def transpose(music: _M, semitones: int) -> _M: ...
-def transpose_interval(music: _M, interval: str) -> _M: ...
-def transpose_to_key(music: _M, key: str) -> _M: ...
-def change_language(music: _M, language: str) -> _M: ...
+def transpose(score: Score, semitones: int) -> Score: ...
+def transpose_interval(score: Score, interval: str) -> Score: ...
+def transpose_to_key(score: Score, key: str) -> Score: ...
+def change_language(score: Score, language: str) -> Score: ...
 def invert(
-    music: _M,
+    score: Score,
     *,
     step: str = "C",
     alter: int = 0,
     octave: int = 4,
-) -> _M: ...
-def retrograde(music: _M) -> _M: ...
+) -> Score: ...
+def retrograde(score: Score) -> Score: ...
 
 # -- ML representations (Epic D) ---------------------------------------------
 
-import numpy as np
-import numpy.typing as npt
-
 def to_note_array(
-    doc: MusicDocument, resolution: int = 480, *, pitch: str = "sounding"
+    score: Score, resolution: int = 480, *, pitch: str = "sounding"
 ) -> npt.NDArray[np.int32]:
-    """Encode a document as a ``(N, 4)`` array: (onset, duration, pitch, velocity).
+    """Encode a score as a ``(N, 4)`` array: (onset, duration, pitch, velocity).
 
     Pitches sound as played (a B♭ clarinet's written D is a C) unless
     ``pitch="written"``. Velocities are those ``to_midi`` plays (LilyPond's
@@ -656,18 +641,20 @@ def to_note_array(
 
 def from_note_array(
     array: npt.NDArray[np.int32], resolution: int = 480
-) -> MusicDocument:
-    """Decode a ``(N, 4)`` note array back into a document."""
+) -> Score:
+    """Decode a ``(N, 4)`` note array back into a score."""
     ...
 
 def to_event_sequence(
-    doc: MusicDocument,
+    score: Score,
     resolution: int = 480,
     max_time_shift: int = 100,
     velocity_bins: int = 32,
     encode_velocity: bool = True,
+    *,
+    pitch: str = "sounding",
 ) -> npt.NDArray[np.int64]:
-    """Encode a document as a 1-D event-code sequence (Performance-RNN style)."""
+    """Encode a score as a 1-D event-code sequence (Performance-RNN style)."""
     ...
 
 def from_event_sequence(
@@ -676,28 +663,51 @@ def from_event_sequence(
     max_time_shift: int = 100,
     velocity_bins: int = 32,
     encode_velocity: bool = True,
-) -> MusicDocument:
-    """Decode an event-code sequence back into a document."""
+) -> Score:
+    """Decode an event-code sequence back into a score."""
+    ...
+
+def event_vocab_size(
+    max_time_shift: int = 100,
+    velocity_bins: int = 32,
+    encode_velocity: bool = True,
+) -> int:
+    """Total number of token codes for the given event-sequence vocabulary parameters."""
+    ...
+
+def event_name(
+    code: int,
+    max_time_shift: int = 100,
+    velocity_bins: int = 32,
+    encode_velocity: bool = True,
+) -> str:
+    """Human-readable name of an event code (e.g. ``"note-on:60"``, ``"time-shift:12"``)."""
     ...
 
 def to_piano_roll(
-    doc: MusicDocument, resolution: int = 480, encode_velocity: bool = True
+    score: Score,
+    resolution: int = 480,
+    encode_velocity: bool = True,
+    *,
+    pitch: str = "sounding",
 ) -> npt.NDArray[np.uint8]:
-    """Encode a document as a ``(T, 128)`` piano-roll matrix."""
+    """Encode a score as a ``(T, 128)`` piano-roll matrix."""
     ...
 
 def from_piano_roll(
     array: npt.NDArray[np.uint8],
     resolution: int = 480,
     encode_velocity: bool = True,
-) -> MusicDocument:
-    """Decode a ``(T, 128)`` piano-roll matrix back into a document."""
+) -> Score:
+    """Decode a ``(T, 128)`` piano-roll matrix back into a score."""
     ...
 
 def compute_metrics(
-    doc: MusicDocument,
+    score: Score,
     resolution: int = 480,
     measure_resolution: int | None = None,
+    *,
+    pitch: str = "sounding",
 ) -> dict[str, Any]:
     """Compute objective evaluation metrics (NaN where undefined).
 
@@ -705,4 +715,15 @@ def compute_metrics(
     pitch_class_histogram, pitch_entropy, pitch_class_entropy, polyphony,
     polyphony_rate, empty_beat_rate, scale_consistency, groove_consistency.
     """
+    ...
+
+def pitch_in_scale_rate(
+    score: Score,
+    root: int,
+    mode: str = "major",
+    resolution: int = 480,
+    *,
+    pitch: str = "sounding",
+) -> float:
+    """Fraction of notes falling in the given scale (``root`` 0–11, ``mode`` ``"major"`` or ``"minor"``)."""
     ...

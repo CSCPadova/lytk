@@ -180,6 +180,8 @@ impl Pitch {
     /// Transposition algorithm from quickly's `Transposer`: decompose into
     /// diatonic steps and chromatic remainder, then adjust.
     pub fn transposed(&self, semitones: i32) -> Self {
+        let int_alter = *self.alter.numer() / *self.alter.denom();
+        let frac_alter = self.alter - Alter::from_integer(int_alter);
         let current_midi = self.midi_number();
         let target_midi = current_midi + semitones;
 
@@ -203,10 +205,21 @@ impl Pitch {
 
         Self {
             step: best_step,
-            alter: Alter::from_integer(remaining_alter),
+            alter: Alter::from_integer(remaining_alter) + frac_alter,
             octave: target_octave,
             accidental: AccidentalDisplay::None,
         }
+    }
+
+    /// Build a pitch for a MIDI note number using sharp or flat spelling.
+    pub fn from_midi(midi: u8, use_sharps: bool) -> Self {
+        let midi = i32::from(midi);
+        let (step, alter) = if use_sharps {
+            sharp_spelling(midi)
+        } else {
+            flat_spelling(midi)
+        };
+        pitch_at(step, alter, midi)
     }
 
     /// Transpose by a generic interval, given as signed diatonic steps and

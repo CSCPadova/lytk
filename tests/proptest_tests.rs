@@ -12,10 +12,9 @@ use _core::ir::pitch::{Alter, Pitch, PitchStep};
 use _core::ir::score::{Score, ScoreChild};
 use _core::ir::voice::Voice;
 use _core::ir::Part;
-use _core::transforms::invert::Invert;
-use _core::transforms::retrograde::Retrograde;
-use _core::transforms::transpose::Transpose;
-use _core::transforms::Transform;
+use _core::transforms::invert::invert;
+use _core::transforms::retrograde::retrograde;
+use _core::transforms::transpose::transpose;
 
 use proptest::prelude::*;
 
@@ -271,8 +270,8 @@ proptest! {
 
         let original_midis = collect_midi(&score);
 
-        let up = Transpose::new(semitones).apply(&score);
-        let back = Transpose::new(-semitones).apply(&up);
+        let up = transpose(&score, semitones);
+        let back = transpose(&up, -semitones);
 
         let roundtrip_midis = collect_midi(&back);
         prop_assert_eq!(roundtrip_midis, original_midis,
@@ -296,9 +295,8 @@ proptest! {
         let original_midis = collect_midi(&score);
 
         let axis = Pitch::new(axis_step, axis_octave);
-        let inv = Invert::new(axis);
-        let once = inv.apply(&score);
-        let twice = inv.apply(&once);
+        let once = invert(&score, axis);
+        let twice = invert(&once, axis);
 
         let roundtrip_midis = collect_midi(&twice);
         prop_assert_eq!(roundtrip_midis, original_midis,
@@ -318,9 +316,8 @@ proptest! {
 
         let original_midis = collect_midi(&score);
 
-        let ret = Retrograde::new();
-        let once = ret.apply(&score);
-        let twice = ret.apply(&once);
+        let once = retrograde(&score);
+        let twice = retrograde(&once);
 
         let roundtrip_midis = collect_midi(&twice);
         prop_assert_eq!(roundtrip_midis, original_midis,
@@ -342,7 +339,7 @@ proptest! {
             .collect();
         let score = make_score(notes);
 
-        let transposed = Transpose::new(semitones).apply(&score);
+        let transposed = transpose(&score, semitones);
         prop_assert_eq!(collect_midi(&transposed).len(), n);
     }
 
@@ -360,7 +357,7 @@ proptest! {
             .collect();
         let score = make_score(notes);
 
-        let inverted = Invert::default().apply(&score);
+        let inverted = invert(&score, Pitch::new(PitchStep::C, 4));
         prop_assert_eq!(collect_midi(&inverted).len(), n);
     }
 
@@ -378,7 +375,7 @@ proptest! {
             .collect();
         let score = make_score(notes);
 
-        let reversed = Retrograde::new().apply(&score);
+        let reversed = retrograde(&score);
         prop_assert_eq!(collect_midi(&reversed).len(), n);
     }
 
@@ -395,7 +392,7 @@ proptest! {
 
         let original_midis = collect_midi(&score);
 
-        let reversed_score = Retrograde::new().apply(&score);
+        let reversed_score = retrograde(&score);
         let reversed_midis = collect_midi(&reversed_score);
 
         // With a single measure, retrograde reverses element order.
@@ -420,9 +417,8 @@ proptest! {
         let score = make_score(notes);
         let n = collect_midi(&score).len();
 
-        let t = Transpose::new(semitones);
-        let inv = Invert::default();
-        let result = t.apply(&inv.apply(&t.apply(&score)));
+        let axis = Pitch::new(PitchStep::C, 4);
+        let result = transpose(&invert(&transpose(&score, semitones), axis), semitones);
         prop_assert_eq!(collect_midi(&result).len(), n);
     }
 }

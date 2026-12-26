@@ -175,14 +175,14 @@ class TestConvert:
         assert "stdout" in result.stderr
 
     def test_ly_to_ly_keeps_structure(self, tmp_path: Path):
-        """LilyPond to LilyPond goes through the Music tree, not measures."""
+        """LilyPond to LilyPond preserves key and pitch structure."""
         src = tmp_path / "m.ly"
         src.write_text(r"\score { \new Staff { \key c \major c'4 d' e' f' } }")
         out = tmp_path / "up.ly"
         ok("transpose", str(src), "-o", str(out), "-s", "2")
         text = out.read_text()
         assert "\\key d \\major" in text
-        assert "pB =" not in text
+        assert [n[2] for n in lytk.from_lilypond(out).notes()] == [62, 64, 66, 67]
 
 
 class TestStreams:
@@ -352,7 +352,15 @@ class TestOtherTransforms:
 
     @pytest.mark.parametrize(
         ("text", "expected"),
-        [("c4", ("C", 0, 4)), ("fs3", ("F", 1, 3)), ("bf5", ("B", -1, 5)), ("C#4", ("C", 1, 4)), ("css2", ("C", 2, 2))],
+        [
+            ("c4", ("C", 0, 4)),
+            ("fs3", ("F", 1, 3)),
+            ("FS3", ("F", 1, 3)),
+            ("bf5", ("B", -1, 5)),
+            ("Bb4", ("B", -1, 4)),
+            ("C#4", ("C", 1, 4)),
+            ("css2", ("C", 2, 2)),
+        ],
     )
     def test_parse_axis(self, text: str, expected: tuple[str, int, int]):
         assert cli.parse_axis(text) == expected
@@ -613,3 +621,39 @@ class TestInspection:
         src.write_text("{ \\grace <d' f'>8 c'1 }")
         bars = json.loads(ok("positions", str(src)).stdout)["parts"][0]["measures"]
         assert bars[0]["duration"] == 4.0
+
+    def test_info_from_stdin(self):
+        data = json.loads(ok("info", "-", "--from", "ly", "--json", input=SIMPLE_LY).stdout)
+        assert data["note_count"] == 3
+
+    def test_check_with_include_path(self, tmp_path: Path):
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        (lib / "notes.ily").write_text("{ c'4 d'4 }\n")
+        src = tmp_path / "main.ly"
+        src.write_text('\\include "notes.ily"\n')
+        assert ok("check", "--semantic", "-I", str(lib), str(src)).stdout == ""
+
+    def test_bundle_disambiguates_duplicate_part_names(self, tmp_path: Path):
+        src = tmp_path / "dup.ly"
+        src.write_text(
+            r'<< \new Staff \with { instrumentName = "Violin" } { c\'1 }'
+            r' \new Staff \with { instrumentName = "Violin" } { e\'1 } >>'
+        )
+        out = tmp_path / "parts"
+        ok("bundle", str(src), "-o", str(out), "-f", "ly")
+        assert len(list(out.glob("*.ly"))) == 2
+
+    def test_batch_rejects_boolean_transpose(self, tmp_path: Path):
+        jobs = tmp_path / "jobs.json"
+        jobs.write_text(json.dumps([{"in": str(FIXTURE_XML), "out": str(tmp_path / "o.ly"), "transpose": True}]))
+        result = run("batch", str(jobs), "-j", "1")
+        assert result.exit_code == 1
+
+    def test_convert_directory_refuses_in_place_same_format(self, tmp_path: Path):
+        corpus = tmp_path / "in"
+        corpus.mkdir()
+        (corpus / "a.ly").write_text(SIMPLE_LY)
+        result = run("convert", str(corpus), "-o", str(corpus), "-f", "ly", "-j", "1")
+        assert result.exit_code == 1
+        assert "overwrite" in result.stderr

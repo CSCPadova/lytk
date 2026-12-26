@@ -9,9 +9,10 @@ use std::collections::HashMap;
 use super::serde_defaults::{is_default, is_one, one};
 use serde::{Deserialize, Serialize};
 
-use super::duration::Duration;
+use super::direction::{BarlineType, EndingType, RepeatDirection};
+use super::duration::{Duration, Frac};
 use super::language::{PitchLanguage, PitchMode};
-use super::music::ContextType;
+use super::measure::{KeySignature, Measure, TimeSignature};
 use super::part::Part;
 
 /// Score identification and metadata.
@@ -155,6 +156,28 @@ impl std::fmt::Display for Score {
     }
 }
 
+/// How a part group is styled in LilyPond (`StaffGroup`, `ChoirStaff`,
+/// `PianoStaff`, `GrandStaff`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextType {
+    StaffGroup,
+    ChoirStaff,
+    PianoStaff,
+    GrandStaff,
+}
+
+impl ContextType {
+    /// The LilyPond context name.
+    pub fn ly_name(&self) -> &'static str {
+        match self {
+            Self::StaffGroup => "StaffGroup",
+            Self::ChoirStaff => "ChoirStaff",
+            Self::PianoStaff => "PianoStaff",
+            Self::GrandStaff => "GrandStaff",
+        }
+    }
+}
+
 named_enum! {
     /// How a part group is bracketed (MusicXML's `<group-symbol>`).
     #[derive(Default)]
@@ -227,6 +250,226 @@ impl std::fmt::Display for PartGroup {
             self.children.len()
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Played bar order (shared by MIDI export and ML representations)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct BarMarks {
+    forward: bool,
+    backward: bool,
+    times: Option<u8>,
+    ending: Option<u8>,
+    ending_end: bool,
+}
+
+/// Score-wide bar schedule: each measure's length, active meter/key, and the
+/// order bars are played in (unfolding volta repeats and endings) with their
+/// start positions in whole notes.
+pub(crate) struct PlayedBars {
+    pub(crate) len: Vec<Frac>,
+    pub(crate) meter: Vec<Option<TimeSignature>>,
+    pub(crate) key: Vec<Option<KeySignature>>,
+    /// Played measure indices.
+    pub(crate) order: Vec<usize>,
+    /// Start (whole notes) of each played bar.
+    pub(crate) start: Vec<Frac>,
+    /// Where the music ends.
+    pub(crate) end: Frac,
+}
+
+impl PlayedBars {
+    pub(crate) fn new(parts: &[&Part], unfold: bool) -> Self {
+        let zero = Frac::from_integer(0);
+        let n = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
+        let (mut meter, mut key) = (None, None);
+        let mut bars = Self {
+            len: Vec::with_capacity(n),
+            meter: Vec::with_capacity(n),
+            key: Vec::with_capacity(n),
+            order: Vec::new(),
+            start: Vec::new(),
+            end: zero,
+        };
+        let mut marks = vec![BarMarks::default(); n + 1];
+        for i in 0..n {
+            let at: Vec<&Measure> = parts.iter().filter_map(|p| p.measures.get(i)).collect();
+            let attrs = || at.iter().filter_map(|m| m.attributes.as_ref());
+            if let Some(t) = attrs().find_map(|a| a.time.clone()) {
+                meter = Some(t);
+            }
+            if let Some(k) = attrs().find_map(|a| a.key) {
+                key = Some(k);
+            }
+            let content = at.iter().map(|m| m.content_length()).max().unwrap_or(zero);
+            let meter_len = meter
+                .as_ref()
+                .map(TimeSignature::beats_fraction)
+                .filter(|l| *l > zero)
+                .unwrap_or_else(|| Frac::from_integer(1));
+            bars.len
+                .push(if content > zero { content } else { meter_len });
+            bars.meter.push(meter.clone());
+            bars.key.push(key);
+            for m in &at {
+                read_bar_marks(m, i, &mut marks);
+            }
+        }
+        bars.order = if unfold {
+            played_bar_order(&marks[..n])
+        } else {
+            (0..n).collect()
+        };
+        let mut pos = zero;
+        for &i in &bars.order {
+            bars.start.push(pos);
+            pos += bars.len[i];
+        }
+        bars.end = pos;
+        bars
+    }
+}
+
+fn read_bar_marks(m: &Measure, i: usize, marks: &mut [BarMarks]) {
+    for (b, left) in [(&m.left_barline, true), (&m.right_barline, false)] {
+        let Some(b) = b else { continue };
+        let forward = b.repeat_direction == Some(RepeatDirection::Forward)
+            || matches!(b.style, BarlineType::RepeatForward);
+        let backward = b.repeat_direction == Some(RepeatDirection::Backward)
+            || matches!(
+                b.style,
+                BarlineType::RepeatBackward | BarlineType::RepeatBoth
+            );
+        if forward {
+            marks[if left { i } else { i + 1 }].forward = true;
+        }
+        if backward && !left {
+            marks[i].backward = true;
+            if b.style == BarlineType::RepeatBoth {
+                marks[i + 1].forward = true;
+            }
+        }
+        if b.repeat_times.is_some() {
+            // A forward repeat on a right barline opens bar `i + 1`, so its
+            // repeat count belongs to bar `i + 1` unless this barline also
+            // closes a backward repeat.
+            let target = if forward && !left && !backward {
+                i + 1
+            } else {
+                i
+            };
+            marks[target].times = marks[target].times.or(b.repeat_times);
+        }
+        match b.ending_type {
+            Some(EndingType::Start) if b.ending_number.is_some() => {
+                marks[i].ending = b.ending_number
+            }
+            Some(EndingType::Stop | EndingType::Discontinue) => marks[i].ending_end = true,
+            _ => {}
+        }
+    }
+}
+
+/// The order bars are played in: volta repeats with their endings.
+/// With fewer endings than passes (e.g. 3 passes with 2 endings), extra passes
+/// play the first ending (LilyPond's rule) before the final ending on the last pass.
+fn played_bar_order(marks: &[BarMarks]) -> Vec<usize> {
+    let n = marks.len();
+    let ending_end = |i: usize| -> usize {
+        (i..n)
+            .find(|&j| {
+                marks[j].ending_end
+                    || marks[j].backward
+                    || (j + 1 < n && (marks[j + 1].ending.is_some() || marks[j + 1].forward))
+            })
+            .unwrap_or(n.saturating_sub(1))
+    };
+    let repeat_info = |start: usize| -> (u32, u32) {
+        let mut explicit = None;
+        let mut last_ending = 0u32;
+        for (j, m) in marks.iter().enumerate().skip(start) {
+            if j > start && m.forward {
+                break;
+            }
+            explicit = explicit.or(m.times);
+            if let Some(e) = m.ending {
+                last_ending = last_ending.max(e as u32);
+            }
+            if m.backward && m.times.is_some() {
+                explicit = m.times;
+            }
+            if m.backward && last_ending == 0 && marks.get(j + 1).is_none_or(|x| x.ending.is_none())
+            {
+                break;
+            }
+        }
+        let times = explicit.map(u32::from).unwrap_or(last_ending.max(2));
+        (times, last_ending)
+    };
+    let mut order = Vec::new();
+    let (mut i, mut pass, mut start) = (0usize, 1u32, 0usize);
+    let mut jumped = false;
+    let limit = n * 16 + 16;
+    while i < n && order.len() < limit {
+        if marks[i].forward && !jumped {
+            start = i;
+            pass = 1;
+        }
+        jumped = false;
+        if let Some(num) = marks[i].ending {
+            let end = ending_end(i);
+            let (times, max_ending) = repeat_info(start);
+            let last = (end + 1..n)
+                .take_while(|&j| !marks[j].forward)
+                .all(|j| marks[j].ending.is_none());
+            // Extra passes when `times > max_ending >= 2` play ending 1 (LilyPond rule).
+            let extra = if max_ending >= 2 {
+                times.saturating_sub(max_ending)
+            } else {
+                0
+            };
+            let plays = if num == 1 && extra > 0 && marks[end].backward {
+                pass <= 1 + extra
+            } else if extra > 0 {
+                pass == num as u32 + extra
+            } else {
+                num as u32 == pass || (last && pass > num as u32 && !marks[end].backward)
+            };
+            if !plays {
+                i = end + 1;
+                continue;
+            }
+            order.extend(i..=end);
+            if marks[end].backward && pass < times {
+                pass += 1;
+                i = start;
+                jumped = true;
+                continue;
+            }
+            if pass >= times || last {
+                pass = 1;
+                start = end + 1;
+            }
+            i = end + 1;
+            continue;
+        }
+        order.push(i);
+        if marks[i].backward {
+            let (times, _) = repeat_info(start);
+            if pass < times {
+                pass += 1;
+                i = start;
+                jumped = true;
+                continue;
+            }
+            pass = 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    order
 }
 
 #[cfg(test)]

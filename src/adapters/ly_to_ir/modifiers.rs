@@ -91,10 +91,10 @@ pub(super) fn consume_repeat(state: &mut WalkState, children: &[Node], mut i: us
         return consume_tremolo_repeat(state, children, i, count);
     }
 
-    // For unfold repeats, walk the body block `repeat_count` times — the music
-    // is repeated literally (was previously walked only once, dropping N-1
-    // copies).
-    if repeat_type == "unfold" {
+    // For unfold and percent repeats, walk the body block `count` times —
+    // the music is played literally. If `\alternative` follows `\repeat unfold`,
+    // walk the matching alternative on each pass.
+    if matches!(repeat_type.as_str(), "unfold" | "percent") {
         // LilyPond makes the written music relative once and then copies
         // it: every pass starts from the same reference pitch, so copies
         // are identical instead of climbing an octave step per pass.
@@ -102,14 +102,35 @@ pub(super) fn consume_repeat(state: &mut WalkState, children: &[Node], mut i: us
         // an empty body cannot spin for billions of passes either.
         let reference = state.prev_pitch;
         let mut next = i;
-        for _ in 0..count.max(1) {
+        let mut alt_blocks: Vec<Node> = Vec::new();
+        let mut after_alts: Option<usize> = None;
+        for pass in 0..count.max(1) {
             if !state.spend(1) {
                 break;
             }
             state.prev_pitch = reference;
             next = walk_repeat_body(state, children, i);
+            if pass == 0
+                && next < children.len()
+                && children[next].kind() == "escaped_word"
+                && state.text(children[next]) == "\\alternative"
+                && children
+                    .get(next + 1)
+                    .is_some_and(|n| n.kind() == "expression_block")
+            {
+                let mut c = children[next + 1].walk();
+                alt_blocks = children[next + 1]
+                    .children(&mut c)
+                    .filter(|n| n.kind() == "expression_block")
+                    .collect();
+                after_alts = Some(next + 2);
+            }
+            if !alt_blocks.is_empty() {
+                let alt_idx = (pass as usize).min(alt_blocks.len() - 1);
+                walk_music_block(state, alt_blocks[alt_idx]);
+            }
         }
-        return next;
+        return after_alts.unwrap_or(next);
     }
 
     // Forward repeat where the body starts.
@@ -202,13 +223,19 @@ fn consume_tremolo_repeat(state: &mut WalkState, children: &[Node], i: usize, co
             );
         }
         let copy = body.clone();
-        for _ in 1..count.clamp(1, 1 << 12) {
-            body.extend(copy.iter().cloned());
+        let reps = count.clamp(1, 1 << 12);
+        if state.spend((reps - 1).saturating_mul(copy.len() as u64)) {
+            for _ in 1..reps {
+                body.extend(copy.iter().cloned());
+            }
         }
     }
     state.pos = start;
     for e in body {
-        state.pos += e.metric_duration();
+        let Some(end) = state.end_within_bounds(state.pos, e.metric_duration()) else {
+            break;
+        };
+        state.pos = end;
         state.current_voice.push(e);
     }
     i
@@ -236,6 +263,10 @@ fn walk_repeat_body(state: &mut WalkState, children: &[Node], mut i: usize) -> u
     while let Some(node) = children.get(i) {
         match node.kind() {
             "expression_block" | "symbol" | "chord" => return walk_one(state, children, i),
+            "parallel_music" => {
+                super::walk::walk_parallel_music(state, *node);
+                return i + 1;
+            }
             "escaped_word" => {
                 let text = state.text(*node).to_string();
                 return handle_escaped_word(state, children, i, &text);

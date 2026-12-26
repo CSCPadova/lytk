@@ -8,61 +8,51 @@ use _core::adapters::abc_to_ir::AbcToIrAdapter;
 use _core::adapters::ir_to_abc::IrToAbcAdapter;
 use _core::adapters::ir_to_ly::IrToLyAdapter;
 use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
-use _core::ir::music::{Music, MusicDocument};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
+use _core::ir::note::VoiceElement;
+use _core::ir::score::Score;
 
 fn read_abc(name: &str) -> String {
     std::fs::read_to_string(format!("tests/fixtures/abc/{name}")).expect("read abc fixture")
 }
 
-fn parse(src: &str) -> MusicDocument {
-    AbcToIrAdapter::new()
-        .convert_str_to_music(src)
-        .expect("ABC → Music")
+fn parse(src: &str) -> Score {
+    AbcToIrAdapter::new().convert_str(src).expect("ABC → Score")
 }
 
-fn emit(doc: &MusicDocument) -> String {
-    IrToAbcAdapter::new()
-        .convert_music(doc)
-        .expect("Music → ABC")
+fn emit(score: &Score) -> String {
+    IrToAbcAdapter::new().convert(score).expect("Score → ABC")
 }
 
-/// Flatten the tree and collect (midi, numer, denom) for every note/chord-note.
-fn pitch_durations(doc: &MusicDocument) -> Vec<(i32, i64, i64)> {
-    fn walk(m: &Music, out: &mut Vec<(i32, i64, i64)>) {
-        match m {
-            Music::Sequential(v) | Music::Simultaneous(v) => {
-                for x in v {
-                    walk(x, out);
+/// Collect (midi, numer, denom) for every non-grace note/chord-note.
+fn pitch_durations(score: &Score) -> Vec<(i32, i64, i64)> {
+    let mut out = Vec::new();
+    for part in score.parts() {
+        for m in &part.measures {
+            for v in &m.voices {
+                for e in &v.elements {
+                    match e {
+                        VoiceElement::Note(n) if !n.is_grace => {
+                            let d = n.duration.actual_duration();
+                            out.push((n.pitch.midi_number(), *d.numer(), *d.denom()));
+                        }
+                        VoiceElement::Chord(c) if !e.is_grace() => {
+                            let d = c.duration.actual_duration();
+                            for n in &c.notes {
+                                out.push((n.pitch.midi_number(), *d.numer(), *d.denom()));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
-            Music::Context { content, .. }
-            | Music::Variable { content, .. }
-            | Music::Tuplet { content, .. } => walk(content, out),
-            Music::Note {
-                pitch, duration, ..
-            } => {
-                let d = duration.actual_duration();
-                out.push((pitch.midi_number(), *d.numer(), *d.denom()));
-            }
-            Music::Chord {
-                pitches, duration, ..
-            } => {
-                let d = duration.actual_duration();
-                for (p, _) in pitches {
-                    out.push((p.midi_number(), *d.numer(), *d.denom()));
-                }
-            }
-            _ => {}
         }
     }
-    let mut out = Vec::new();
-    walk(&doc.music, &mut out);
     out
 }
 
-fn pitch_multiset(doc: &MusicDocument) -> Vec<i32> {
-    let mut v: Vec<i32> = pitch_durations(doc)
+fn pitch_multiset(score: &Score) -> Vec<i32> {
+    let mut v: Vec<i32> = pitch_durations(score)
         .into_iter()
         .map(|(m, _, _)| m)
         .collect();
@@ -125,12 +115,9 @@ fn abc_converts_to_lilypond() {
     assert!(ly.contains('c'), "no notes in LY:\n{ly}");
 }
 
-/// Number of top-level voices (Simultaneous branches), or 1 for a single staff.
-fn voice_count(doc: &MusicDocument) -> usize {
-    match &doc.music {
-        Music::Simultaneous(b) => b.len(),
-        _ => 1,
-    }
+/// Number of parts in the score.
+fn voice_count(score: &Score) -> usize {
+    score.parts().len()
 }
 
 #[test]
@@ -271,23 +258,16 @@ fn abc_wraps_long_bodies_into_lines() {
 
 #[test]
 fn abc_grace_group_is_parsed() {
-    let doc = parse("X:1\nM:4/4\nL:1/4\nK:C\n{d}c {/e}d |\n");
-    fn graces(m: &Music, n: &mut usize) {
-        if let Music::Grace { .. } = m {
-            *n += 1;
-        }
-        match m {
-            Music::Sequential(v) | Music::Simultaneous(v) => v.iter().for_each(|x| graces(x, n)),
-            Music::Context { content, .. }
-            | Music::Variable { content, .. }
-            | Music::Grace { content, .. }
-            | Music::Tuplet { content, .. } => graces(content, n),
-            _ => {}
-        }
-    }
-    let mut n = 0;
-    graces(&doc.music, &mut n);
-    assert_eq!(n, 2, "expected two grace groups");
+    let score = parse("X:1\nM:4/4\nL:1/4\nK:C\n{d}c {/e}d |\n");
+    let graces: usize = score
+        .parts()
+        .iter()
+        .flat_map(|p| &p.measures)
+        .flat_map(|m| &m.voices)
+        .flat_map(|v| &v.elements)
+        .filter(|e| e.is_grace())
+        .count();
+    assert_eq!(graces, 2, "expected two grace notes");
 }
 
 #[test]
@@ -373,8 +353,7 @@ fn endings_are_read_as_endings() {
     let score = AbcToIrAdapter::new()
         .convert_str("X:1\nM:2/4\nL:1/4\nK:C\n|:C D|[1 E F:|[2 G A|]\n")
         .unwrap();
-    let lifted = _core::ir::lift::lift_to_music(&score);
-    let played: Vec<i32> = _core::representations::to_note_array(&lifted, 480)
+    let played: Vec<i32> = _core::representations::to_note_array(&score, 480)
         .notes
         .iter()
         .map(|n| n.pitch as i32)
@@ -456,18 +435,16 @@ fn every_tune_of_a_file() {
 }
 
 /// What a score plays, repeats unfolded.
-fn played(score: &_core::ir::score::Score) -> Vec<i32> {
-    _core::representations::to_note_array(&_core::ir::lift::lift_to_music(score), 480)
+fn played(score: &Score) -> Vec<i32> {
+    _core::representations::to_note_array(score, 480)
         .notes
         .iter()
         .map(|n| n.pitch as i32)
         .collect()
 }
 
-fn via_abc(score: &_core::ir::score::Score) -> _core::ir::score::Score {
-    let abc = IrToAbcAdapter::new()
-        .convert_music(&_core::ir::lift::lift_to_music(score))
-        .unwrap();
+fn via_abc(score: &Score) -> Score {
+    let abc = IrToAbcAdapter::new().convert(score).unwrap();
     AbcToIrAdapter::new()
         .convert_str(&abc)
         .unwrap_or_else(|e| panic!("{e}\n{abc}"))
@@ -525,12 +502,12 @@ fn musicxml_repeats_play_the_same_in_abc() {
     assert_eq!(played(&via_abc(&score)), played(&score));
 }
 
-/// A bar longer than the meter stays one bar through the Music-tree writer.
+/// A bar longer than the meter stays one bar through the ABC writer.
 #[test]
 fn irregular_bars_are_written_whole() {
     let abc = "X:1\nM:4/4\nL:1/4\nK:C\ncdef|gabc'd'|c'4|]\n";
-    let doc = AbcToIrAdapter::new().convert_str_to_music(abc).unwrap();
-    let out = IrToAbcAdapter::new().convert_music(&doc).unwrap();
+    let score = AbcToIrAdapter::new().convert_str(abc).unwrap();
+    let out = IrToAbcAdapter::new().convert(&score).unwrap();
     let bars = |s: &str| {
         let score = AbcToIrAdapter::new().convert_str(s).unwrap();
         score.parts()[0].measures.len()
@@ -543,37 +520,50 @@ fn irregular_bars_are_written_whole() {
 #[test]
 fn writer_keeps_inner_voices_spacers_and_overflow() {
     use _core::ir::duration::{Duration, Frac};
-    use _core::ir::measure::TimeSignature;
+    use _core::ir::measure::{Measure, MeasureAttributes, TimeSignature};
+    use _core::ir::note::Note;
+    use _core::ir::part::Part;
     use _core::ir::pitch::{Pitch, PitchStep};
+    use _core::ir::score::ScoreChild;
+    use _core::ir::voice::Voice;
     // Two voices in a bar, and a skip.
     let abc = "X:1\nM:2/4\nL:1/4\nK:C\nc d & E F|x G|\n";
     let score = AbcToIrAdapter::new().convert_str(abc).unwrap();
-    let out = IrToAbcAdapter::new()
-        .convert_music(&_core::ir::lift::lift_to_music(&score))
-        .unwrap();
+    let out = IrToAbcAdapter::new().convert(&score).unwrap();
     assert!(out.contains('&') && out.contains('x'), "{out}");
     let back = AbcToIrAdapter::new().convert_str(&out).unwrap();
     assert_eq!(played(&back), played(&score), "{out}");
     // D is a half note starting on beat 2 of a 2/4 bar.
-    let note = |step, q| Music::Note {
-        pitch: Pitch::new(step, 4),
-        duration: Duration::new(Frac::new(q, 4)),
-        annotations: Vec::new(),
+    let note = |step, q| {
+        VoiceElement::Note(Box::new(Note::new(
+            Pitch::new(step, 4),
+            Duration::new(Frac::new(q, 4)),
+        )))
     };
-    let doc = MusicDocument {
-        metadata: Default::default(),
-        music: Music::Sequential(vec![
-            Music::TimeSignature(TimeSignature {
-                beats: "2".to_string(),
-                beat_type: 4,
-                symbol: None,
-            }),
+    let mut part = Part::new("P1");
+    let mut m = Measure::new(1);
+    m.attributes = Some(MeasureAttributes {
+        time: Some(TimeSignature {
+            beats: "2".to_string(),
+            beat_type: 4,
+            symbol: None,
+        }),
+        ..Default::default()
+    });
+    m.voices.push(Voice {
+        number: 1,
+        elements: vec![
             note(PitchStep::C, 1),
             note(PitchStep::D, 2),
             note(PitchStep::E, 1),
-        ]),
+        ],
+    });
+    part.measures.push(m);
+    let score = Score {
+        children: vec![ScoreChild::Part(part)],
+        ..Default::default()
     };
-    let out = IrToAbcAdapter::new().convert_music(&doc).unwrap();
+    let out = IrToAbcAdapter::new().convert(&score).unwrap();
     assert!(out.contains("D2- | D2"), "{out}");
 }
 
@@ -610,14 +600,11 @@ fn lone_endings_pickups_and_leading_bar_lines() {
     assert_eq!(played(&score), vec![a, b, a, c]);
     assert_eq!(played(&via_abc(&score)), vec![a, b, a, c]);
 
-    use _core::transforms::retrograde::Retrograde;
-    use _core::transforms::MusicTransform;
-    let doc = AbcToIrAdapter::new()
-        .convert_str_to_music("X:1\nM:4/4\nL:1/4\nK:C\nC | D E F G | A B |]\n")
+    use _core::transforms::retrograde::retrograde;
+    let score = AbcToIrAdapter::new()
+        .convert_str("X:1\nM:4/4\nL:1/4\nK:C\nC | D E F G | A B |]\n")
         .unwrap();
-    let out = IrToAbcAdapter::new()
-        .convert_music(&Retrograde.apply_music(&doc))
-        .unwrap();
+    let out = IrToAbcAdapter::new().convert(&retrograde(&score)).unwrap();
     let body = out.lines().last().unwrap();
     let notes = |s: &str| {
         s.split_whitespace()

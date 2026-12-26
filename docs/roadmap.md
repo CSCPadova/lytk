@@ -2,7 +2,19 @@
 
 Items are grouped by status. Completed items are kept for reference.
 
-## Latest status (2026-10-24, Epic N done: 0.6.0 released)
+## Latest status (2026-12-26, 0.7.0 released)
+
+**0.7.0 collapses the two-layer IR into one `Score` IR and ships a full
+codebase audit.** Layer 1 (`MusicDocument`, `Music`, `Annotation`, `lift`,
+`lower`, and `ir_to_ly/music_emit.rs`) has been deleted: every reader,
+writer, transform, ML representation, metric, dataset loader, and CLI path
+operates directly on `Score`. The audit also fixed bugs and quadratic paths
+across LilyPond, MusicXML, MIDI, ABC, Humdrum, transforms, Python bindings,
+datasets, metrics, and CLI, raising `LY→LY` fidelity to 36/36 pitch and
+34/36 onset+dur, `XML→LY` dynamics from 8/15 to 12/15, `LY→XML` dynamics
+from 2/5 to 4/5, and `LY→LY` clefs from 16/18 to 18/18.
+
+## Previous status (2026-10-24, Epic N done: 0.6.0 released)
 
 **Epic N is done and released as 0.6.0** (tag `v0.6.0`, 2026-10-24). Every
 enum-like name in the IR is an enum (23, by their MusicXML names, so the

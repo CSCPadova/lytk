@@ -5,19 +5,16 @@
 
 `import lytk` gives everything below; `lytk.__version__` is the version.
 
-- **Errors.** Readers (`from_*`, `Score.from_json`/`from_dict`,
-  `MusicDocument.from_json`, `flatten`) raise `lytk.ParseError`, a
-  `ValueError`, when the input cannot be read, and `OSError` when a file
-  cannot be opened. `strict=True` LilyPond readers raise
+- **Errors.** Readers (`from_*`, `Score.from_json`/`from_dict`, `flatten`)
+  raise `lytk.ParseError`, a `ValueError`, when the input cannot be read, and
+  `OSError` when a file cannot be opened. `strict=True` LilyPond readers raise
   `lytk.LilyPondSyntaxError`, a `ParseError`, when the reading has an error.
   Writers (`to_*`) raise `ValueError` when a score cannot be written. Any
   function may raise `lytk.InternalError`, a bug in lytk.
 - **Positions** (`Diagnostic`, `HeaderField`, `Token`) are character
   offsets: `text[d.start:d.end]` is the span.
-- **One LilyPond parse.** `from_lilypond_string` and
-  `from_lilypond_music_string` (and their file twins) run the same parse,
-  walk and assembly: the Music tree of `MusicDocument` is lifted from the
-  `Score`. Whatever one accepts, the other accepts too.
+- **Paths.** Every file reader, file writer, `flatten`, `flatten_string`, and
+  `check_lilypond` accepts either `str` or `os.PathLike[str]`.
 
 ## Errors and diagnostics
 
@@ -75,13 +72,13 @@ Character offset: ``text[d.start:d.end]`` is the span.
 
 #### `Diagnostic.end: int`
 
-### `check_lilypond(text: str, *, semantic: bool=False, include_paths: list[str] | None=None) -> list[Diagnostic]`
+### `check_lilypond(text: str, *, semantic: bool=False, base_dir: PathLike | None=None, include_paths: list[PathLike] | None=None) -> list[Diagnostic]`
 
 Diagnostics of LilyPond text, in source order: the syntax only (fast,
 nothing is read), or with ``semantic=True`` what a reading reports too.
 Never raises for bad input: input too large to read is a ``too-large``
-error. *include_paths* follows includes as the readers do; an included
-file that cannot be read raises ``OSError``.
+error. *base_dir* and *include_paths* follow includes as the readers do;
+an included file that cannot be read raises ``OSError``.
 
 ### class `HeaderField`
 
@@ -212,51 +209,9 @@ Counts of LilyPond source text from its tokens: ``bytes``, ``lines``,
 
 ## Scores
 
-### class `MusicDocument`
-
-Opaque handle to a parsed music document (Layer 1 Music tree).
-
-#### `MusicDocument.title: str | None`
-
-#### `MusicDocument.composer: str | None`
-
-#### `MusicDocument.subtitle: str | None`
-
-#### `MusicDocument.arranger: str | None`
-
-#### `MusicDocument.language: str | None`
-
-#### `MusicDocument.diagnostics: list[Diagnostic]`
-
-What reading LilyPond reported (empty for other sources).
-
-#### `MusicDocument.lyricist: str | None`
-
-#### `MusicDocument.lilypond_version: LilyPondVersion | None`
-
-As :attr:`Score.lilypond_version`.
-
-#### `MusicDocument.header: dict[str, str]`
-
-Every header field, as :attr:`Score.header`.
-
-#### `MusicDocument.notes(resolution: int=480) -> list[tuple[int, int, int, int]]`
-
-Notes as ``(onset, duration, pitch, velocity)`` tuples in time steps.
-
-#### `MusicDocument.to_json() -> str`
-
-The document's IR as JSON, as :meth:`Score.to_json`.
-
-#### static `MusicDocument.from_json(json: str) -> MusicDocument`
-
-A document from :meth:`to_json`'s JSON, as :meth:`Score.from_json`.
-
-#### `MusicDocument.to_score() -> Score`
-
 ### class `Score`
 
-Opaque handle to a parsed music score.
+Opaque handle to a parsed music score. Picklable and comparable.
 
 #### `Score.title: str | None`
 
@@ -309,22 +264,21 @@ A score from :meth:`to_json`'s JSON. JSON without ``"schema": 1``
 
 :meth:`from_json` from a dict.
 
-#### `Score.to_music_document() -> MusicDocument`
-
-#### `Score.notes(resolution: int=480) -> list[tuple[int, int, int, int]]`
+#### `Score.notes(resolution: int=480, *, pitch: str='sounding') -> list[tuple[int, int, int, int]]`
 
 Notes as ``(onset, duration, pitch, velocity)`` tuples in time steps.
+Pitches sound as played unless ``pitch="written"``.
 
 #### `Score.iter_parts() -> list[Part]`
 
 Structured navigation: parts as typed :class:`Part` objects.
 
 
-## Structured note navigation (read-only Layer-2 tree)
+## Structured note navigation (read-only tree)
 
 ### class `Part`
 
-An instrument part — a sequence of measures (read-only).
+An instrument part — a sequence of measures (read-only, comparable).
 
 #### `Part.name: str`
 
@@ -338,6 +292,8 @@ An instrument part — a sequence of measures (read-only).
 
 #### `Part.midi_channel: int`
 
+MIDI channel (1–16, or 0 if unset).
+
 #### `Part.staves: int`
 
 #### `Part.measures: list[Measure]`
@@ -348,7 +304,7 @@ Every sounding note in the part.
 
 ### class `Measure`
 
-A measure / bar (read-only).
+A measure / bar (read-only, comparable).
 
 #### `Measure.number: int`
 
@@ -358,6 +314,8 @@ A measure / bar (read-only).
 
 #### `Measure.senza_misura: bool`
 
+#### `Measure.measure_repeat: int | None`
+
 #### `Measure.time_signature: tuple[str, int, str | None] | None`
 
 ``(beats, beat_type, symbol)`` if set at this measure, else None.
@@ -366,13 +324,25 @@ A measure / bar (read-only).
 
 ``(fifths, mode)`` if set at this measure, else None.
 
+#### `Measure.clefs: dict[int, tuple[str, int, int]]`
+
+Clefs set at this measure: ``{staff: (sign, line, octave_change)}``.
+
+#### `Measure.harmonies: list[dict[str, Any]]`
+
+Chord symbols in this measure.
+
+#### `Measure.left_barline: dict[str, Any] | None`
+
+#### `Measure.right_barline: dict[str, Any] | None`
+
 #### `Measure.voices: list[Voice]`
 
 #### `Measure.notes: list[Note]`
 
 ### class `Voice`
 
-A voice within a measure (read-only).
+A voice within a measure (read-only, comparable).
 
 #### `Voice.number: int`
 
@@ -384,7 +354,7 @@ Every sounding note (chord members flattened).
 
 ### class `Note`
 
-A single pitched note (read-only).
+A single pitched note (read-only, comparable).
 
 #### `Note.pitch: Pitch`
 
@@ -404,6 +374,20 @@ Exact duration as ``(numerator, denominator)`` of a whole note.
 
 #### `Note.is_grace: bool`
 
+#### `Note.grace_slash: bool`
+
+#### `Note.after_grace: bool`
+
+#### `Note.is_cue: bool`
+
+#### `Note.tremolo_marks: int`
+
+#### `Note.stem_direction: str | None`
+
+#### `Note.notehead: str | None`
+
+#### `Note.fermata: str | None`
+
 #### `Note.velocity: int | None`
 
 MIDI velocity the note was played with, when known.
@@ -412,7 +396,21 @@ MIDI velocity the note was played with, when known.
 
 Tie events: ``"start"`` / ``"stop"`` / ``"continue"``.
 
+#### `Note.slurs: list[tuple[str, int]]`
+
+Slur events as ``(type, number)`` tuples.
+
 #### `Note.articulations: list[str]`
+
+#### `Note.ornaments: list[str]`
+
+#### `Note.technicals: list[tuple[str, str]]`
+
+#### `Note.beams: list[tuple[int, str]]`
+
+#### `Note.tuplet: tuple[int, int] | None`
+
+Tuplet ratio ``(actual, normal)`` if scaled, else ``None``.
 
 #### `Note.lyrics: list[str]`
 
@@ -425,7 +423,7 @@ with ``‿``).
 
 ### class `Rest`
 
-A rest or spacer (read-only).
+A rest or spacer (read-only, comparable).
 
 #### `Rest.duration: float`
 
@@ -441,7 +439,7 @@ A rest or spacer (read-only).
 
 ### class `Chord`
 
-A chord — notes sounding together (read-only).
+A chord — notes sounding together (read-only, comparable).
 
 #### `Chord.duration: float`
 
@@ -455,15 +453,19 @@ A chord — notes sounding together (read-only).
 
 ### class `Pitch`
 
-A note's pitch (read-only).
+A note's pitch (read-only, comparable, hashable).
 
 #### `Pitch.step: str`
 
 Diatonic step name, e.g. ``"C"``.
 
-#### `Pitch.alter: int`
+#### `Pitch.alter: float`
 
-Chromatic alteration in semitones (1 = sharp, -1 = flat).
+Chromatic alteration in semitones (1.0 = sharp, -1.0 = flat, 0.5 = quarter-sharp).
+
+#### `Pitch.alter_fraction: tuple[int, int]`
+
+Exact chromatic alteration as ``(numerator, denominator)`` of a semitone.
 
 #### `Pitch.octave: int`
 
@@ -478,7 +480,7 @@ Scientific pitch name, e.g. ``"C#4"``.
 
 ## Adapters
 
-### `from_musicxml(path: str) -> Score`
+### `from_musicxml(path: PathLike) -> Score`
 
 ### `from_musicxml_string(xml: str) -> Score`
 
@@ -486,7 +488,7 @@ Scientific pitch name, e.g. ``"C#4"``.
 
 Parse MusicXML or compressed MXL from in-memory bytes.
 
-### `from_lilypond(path: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> Score`
+### `from_lilypond(path: PathLike, *, language: str | None=None, strict: bool=False, include_paths: list[PathLike] | None=None) -> Score`
 
 The first movement; ``strict=True`` raises LilyPondSyntaxError on an
 error. The diagnostics are in ``Score.diagnostics`` either way. With
@@ -494,33 +496,22 @@ error. The diagnostics are in ``Score.diagnostics`` either way. With
 then the paths); a diagnostic in an included file is reported at its
 ``\include``, and one not found is an ``ignored-include`` warning.
 
-### `from_lilypond_string(text: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> Score`
+### `from_lilypond_string(text: str, *, language: str | None=None, strict: bool=False, include_paths: list[PathLike] | None=None) -> Score`
 
-### `from_lilypond_movements(path: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> list[Score]`
+### `from_lilypond_movements(path: PathLike, *, language: str | None=None, strict: bool=False, include_paths: list[PathLike] | None=None) -> list[Score]`
 
 Every movement of a LilyPond file: one score per ``\score`` block and
 per top-level music expression, each with the file's diagnostics.
 
-### `from_lilypond_movements_string(text: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> list[Score]`
+### `from_lilypond_movements_string(text: str, *, language: str | None=None, strict: bool=False, include_paths: list[PathLike] | None=None) -> list[Score]`
 
 Every movement of LilyPond text, each with the text's diagnostics.
 
-### `from_lilypond_music(path: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> MusicDocument`
-
-### `from_lilypond_music_movements(path: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> list[MusicDocument]`
-
-Every movement of a LilyPond file as a Music tree, each with the
-file's diagnostics.
-
-### `from_lilypond_music_string(text: str, *, language: str | None=None, strict: bool=False, include_paths: list[str] | None=None) -> MusicDocument`
-
-### `from_abc(path: str) -> Score`
-
-### `from_humdrum(path: str) -> Score`
+### `from_abc(path: PathLike) -> Score`
 
 ### `from_abc_string(text: str) -> Score`
 
-### `from_abc_tunes(path: str) -> list[Score]`
+### `from_abc_tunes(path: PathLike) -> list[Score]`
 
 Every tune of an ABC file, one score each (``from_abc`` reads the first).
 
@@ -528,95 +519,11 @@ Every tune of an ABC file, one score each (``from_abc`` reads the first).
 
 Every tune of an ABC string, one score each.
 
+### `from_humdrum(path: PathLike) -> Score`
+
 ### `from_humdrum_string(text: str) -> Score`
 
-### `to_lilypond(score: Score, path: str | None=None, *, language: str | None=None, relative: bool | None=None, version: LilyPondVersion | str | None=None) -> str`
-
-*relative*: ``True`` for ``\relative`` entry, ``False`` for absolute,
-``None`` for the score's own.
-
-### `to_lilypond_music(doc: MusicDocument, path: str | None=None, *, version: LilyPondVersion | str | None=None) -> str`
-
-### `to_musicxml(score: Score, path: str | None=None) -> str`
-
-### `to_mxl_bytes(score: Score) -> bytes`
-
-Serialize a score to compressed MusicXML (a ZIP archive).
-
-### `to_abc(score: Score, path: str | None=None) -> str`
-
-### `to_humdrum(score: Score, path: str | None=None) -> str`
-
-
-## LilyPond \include flattening
-
-### `flatten(input: str, output: str | None=None, *, include_paths: list[str] | None=None, add_markers: bool=True) -> str`
-
-### `flatten_string(text: str, *, base_dir: str | None=None, include_paths: list[str] | None=None, add_markers: bool=True) -> str`
-
-Expand the ``\include`` directives of LilyPond text (relative ones
-against *base_dir*, then *include_paths*), found on the parse tree.
-ParseError for a missing file (LilyPond's own, like ``english.ly``, stay
-as they are), a circular include or an expansion past the bounds.
-
-
-## Transforms
-
-### `transpose(music: _M, semitones: int) -> _M`
-
-### `transpose_interval(music: _M, interval: str) -> _M`
-
-### `transpose_to_key(music: _M, key: str) -> _M`
-
-### `change_language(music: _M, language: str) -> _M`
-
-### `invert(music: _M, *, step: str='C', alter: int=0, octave: int=4) -> _M`
-
-### `retrograde(music: _M) -> _M`
-
-
-## ML representations (Epic D)
-
-### `to_note_array(doc: MusicDocument, resolution: int=480, *, pitch: str='sounding') -> npt.NDArray[np.int32]`
-
-Encode a document as a ``(N, 4)`` array: (onset, duration, pitch, velocity).
-
-Pitches sound as played (a B♭ clarinet's written D is a C) unless
-``pitch="written"``. Velocities are those ``to_midi`` plays (LilyPond's
-dynamics table, 90 without a dynamic).
-
-### `from_note_array(array: npt.NDArray[np.int32], resolution: int=480) -> MusicDocument`
-
-Decode a ``(N, 4)`` note array back into a document.
-
-### `to_event_sequence(doc: MusicDocument, resolution: int=480, max_time_shift: int=100, velocity_bins: int=32, encode_velocity: bool=True) -> npt.NDArray[np.int64]`
-
-Encode a document as a 1-D event-code sequence (Performance-RNN style).
-
-### `from_event_sequence(array: npt.NDArray[np.int64], resolution: int=480, max_time_shift: int=100, velocity_bins: int=32, encode_velocity: bool=True) -> MusicDocument`
-
-Decode an event-code sequence back into a document.
-
-### `to_piano_roll(doc: MusicDocument, resolution: int=480, encode_velocity: bool=True) -> npt.NDArray[np.uint8]`
-
-Encode a document as a ``(T, 128)`` piano-roll matrix.
-
-### `from_piano_roll(array: npt.NDArray[np.uint8], resolution: int=480, encode_velocity: bool=True) -> MusicDocument`
-
-Decode a ``(T, 128)`` piano-roll matrix back into a document.
-
-### `compute_metrics(doc: MusicDocument, resolution: int=480, measure_resolution: int | None=None) -> dict[str, Any]`
-
-Compute objective evaluation metrics (NaN where undefined).
-
-Keys: n_pitches_used, n_pitch_classes_used, pitch_range,
-pitch_class_histogram, pitch_entropy, pitch_class_entropy, polyphony,
-polyphony_rate, empty_beat_rate, scale_consistency, groove_consistency.
-
-
-## MIDI
-
-### `from_midi(path: str, *, quantize: int | None=None, swing: bool | None=None) -> Score`
+### `from_midi(path: PathLike, *, quantize: int | None=None, swing: bool | None=None) -> Score`
 
 Parse a Standard MIDI File. ``quantize`` (4, 8, 16 or 32) is the
 shortest plain note value a played file is snapped to; ``swing`` reads
@@ -627,7 +534,22 @@ swung eighths as straight ones marked "Swing" (``True``), never
 
 Parse a Standard MIDI File from in-memory bytes.
 
-### `to_midi(score: Score, path: str, *, unfold_repeats: bool=True) -> None`
+### `to_lilypond(score: Score, path: PathLike | None=None, *, language: str | None=None, relative: bool | None=None, version: LilyPondVersion | str | None=None) -> str`
+
+*relative*: ``True`` for ``\relative`` entry, ``False`` for absolute,
+``None`` for the score's own.
+
+### `to_musicxml(score: Score, path: PathLike | None=None) -> str`
+
+### `to_mxl_bytes(score: Score) -> bytes`
+
+Serialize a score to compressed MusicXML (a ZIP archive).
+
+### `to_abc(score: Score, path: PathLike | None=None) -> str`
+
+### `to_humdrum(score: Score, path: PathLike | None=None) -> str`
+
+### `to_midi(score: Score, path: PathLike, *, unfold_repeats: bool=True) -> None`
 
 Write a score to a Standard MIDI File, playing repeats out unless
 ``unfold_repeats=False``.
@@ -637,11 +559,89 @@ Write a score to a Standard MIDI File, playing repeats out unless
 Serialize a score to Standard MIDI File bytes.
 
 
+## LilyPond \include flattening
+
+### `flatten(input: PathLike, output: PathLike | None=None, *, include_paths: list[PathLike] | None=None, add_markers: bool=True) -> str`
+
+### `flatten_string(text: str, *, base_dir: PathLike | None=None, include_paths: list[PathLike] | None=None, add_markers: bool=True) -> str`
+
+Expand the ``\include`` directives of LilyPond text (relative ones
+against *base_dir*, then *include_paths*), found on the parse tree.
+ParseError for a missing file (LilyPond's own, like ``english.ly``, stay
+as they are), a circular include or an expansion past the bounds.
+
+
+## Transforms
+
+### `transpose(score: Score, semitones: int) -> Score`
+
+### `transpose_interval(score: Score, interval: str) -> Score`
+
+### `transpose_to_key(score: Score, key: str) -> Score`
+
+### `change_language(score: Score, language: str) -> Score`
+
+### `invert(score: Score, *, step: str='C', alter: int=0, octave: int=4) -> Score`
+
+### `retrograde(score: Score) -> Score`
+
+
+## ML representations (Epic D)
+
+### `to_note_array(score: Score, resolution: int=480, *, pitch: str='sounding') -> npt.NDArray[np.int32]`
+
+Encode a score as a ``(N, 4)`` array: (onset, duration, pitch, velocity).
+
+Pitches sound as played (a B♭ clarinet's written D is a C) unless
+``pitch="written"``. Velocities are those ``to_midi`` plays (LilyPond's
+dynamics table, 90 without a dynamic).
+
+### `from_note_array(array: npt.NDArray[np.int32], resolution: int=480) -> Score`
+
+Decode a ``(N, 4)`` note array back into a score.
+
+### `to_event_sequence(score: Score, resolution: int=480, max_time_shift: int=100, velocity_bins: int=32, encode_velocity: bool=True, *, pitch: str='sounding') -> npt.NDArray[np.int64]`
+
+Encode a score as a 1-D event-code sequence (Performance-RNN style).
+
+### `from_event_sequence(array: npt.NDArray[np.int64], resolution: int=480, max_time_shift: int=100, velocity_bins: int=32, encode_velocity: bool=True) -> Score`
+
+Decode an event-code sequence back into a score.
+
+### `event_vocab_size(max_time_shift: int=100, velocity_bins: int=32, encode_velocity: bool=True) -> int`
+
+Total number of token codes for the given event-sequence vocabulary parameters.
+
+### `event_name(code: int, max_time_shift: int=100, velocity_bins: int=32, encode_velocity: bool=True) -> str`
+
+Human-readable name of an event code (e.g. ``"note-on:60"``, ``"time-shift:12"``).
+
+### `to_piano_roll(score: Score, resolution: int=480, encode_velocity: bool=True, *, pitch: str='sounding') -> npt.NDArray[np.uint8]`
+
+Encode a score as a ``(T, 128)`` piano-roll matrix.
+
+### `from_piano_roll(array: npt.NDArray[np.uint8], resolution: int=480, encode_velocity: bool=True) -> Score`
+
+Decode a ``(T, 128)`` piano-roll matrix back into a score.
+
+### `compute_metrics(score: Score, resolution: int=480, measure_resolution: int | None=None, *, pitch: str='sounding') -> dict[str, Any]`
+
+Compute objective evaluation metrics (NaN where undefined).
+
+Keys: n_pitches_used, n_pitch_classes_used, pitch_range,
+pitch_class_histogram, pitch_entropy, pitch_class_entropy, polyphony,
+polyphony_rate, empty_beat_rate, scale_consistency, groove_consistency.
+
+### `pitch_in_scale_rate(score: Score, root: int, mode: str='major', resolution: int=480, *, pitch: str='sounding') -> float`
+
+Fraction of notes falling in the given scale (``root`` 0–11, ``mode`` ``"major"`` or ``"minor"``).
+
+
 ## Datasets (`lytk.datasets`)
 
 ### class `Dataset`
 
-Abstract base: an indexable collection of :class:`MusicDocument` objects.
+Abstract base: an indexable collection of :class:`lytk.Score` objects.
 
 Subclasses implement :meth:`__len__` and :meth:`__getitem__`. Everything
 else (representation conversion, metrics, splits, torch/tf adapters) is
@@ -743,7 +743,7 @@ for events, lengths in loader:
     ...
 ```
 
-#### `Dataset.to_tensorflow_dataloader(representation: str='note_array', *, batch_size: int=1, shuffle: bool=False, pad_value: float=0.0, return_ids: bool=False, representation_kwargs: dict[str, Any] | None=None)`
+#### `Dataset.to_tensorflow_dataloader(representation: str='note_array', *, batch_size: int=1, shuffle: bool=False, shuffle_buffer_size: int=1024, pad_value: float=0.0, return_ids: bool=False, representation_kwargs: dict[str, Any] | None=None)`
 
 Return a batched ``tf.data.Dataset`` of ``(padded, lengths)`` tuples,
 ``(padded, lengths, ids)`` with ``return_ids``.
@@ -838,14 +838,13 @@ ids, cache and errors are the parent's.
 
 #### `Subset.errors: dict[str, str]`
 
-### `load_document(path: str | Path, *, language: str | None=None, include_paths: Sequence[str] | None=None, strict: bool=False, quantize: int | None=None)`
+### `load_document(path: str | Path, *, language: str | None=None, include_paths: Sequence[str | Path] | None=None, strict: bool=False, quantize: int | None=None, swing: bool | None=None) -> _core.Score`
 
-Load any supported music file as a :class:`MusicDocument` (its first
+Load any supported music file as a :class:`lytk.Score` (its first
 movement).
 
-LilyPond is parsed directly into the Layer-1 Music tree; every other format
-is parsed into a Score and lifted. ``language``, ``include_paths`` and
-``strict`` are passed to the LilyPond reader, ``quantize`` to the MIDI one.
+``language``, ``include_paths`` and ``strict`` are passed to the LilyPond
+reader, ``quantize`` and ``swing`` to the MIDI reader.
 
 ### `pad_collate(batch: Sequence[Any], pad_value: float=0.0)`
 
@@ -876,3 +875,45 @@ DataLoader(ds, batch_size=8, collate_fn=partial(pad_collate, pad_value=-1))
 
 - `SUPPORTED_EXTENSIONS`: `['.abc', '.ily', '.kern', '.krn', '.ly', '.mid', '.midi', '.musicxml', '.mxl', '.xml']`
 - `TEXT_FORMATS`: `('lilypond', 'musicxml', 'abc', 'humdrum')`
+
+
+## Evaluation metrics (`lytk.metrics`)
+
+### `compute_descriptors(score: _core.Score, resolution: int=480) -> dict[str, float | None]`
+
+The JS descriptors for one :class:`lytk.Score` (``None`` where undefined).
+
+### `aggregate_descriptor_stats(per_file: Mapping[str, Mapping[str, float | None]]) -> dict[str, dict]`
+
+Compute ``{metric: {mean, std, n}}`` over per-file descriptor values.
+
+### `js_descriptor_similarity(model_agg: Mapping[str, Mapping[str, float | None]], ref_agg: Mapping[str, Mapping[str, float | None]], metrics: tuple[str, ...]=JS_METRICS) -> float | None`
+
+``100 * exp(-2 * mean_JS)`` over the descriptor distributions.
+
+Returns ``None`` if ``metrics`` is empty or any descriptor lacks a usable
+finite mean/std (e.g. < 2 files, or zero variance).
+
+### `js_similarity(model_scores: Iterable[_core.Score], ref_scores: Iterable[_core.Score]) -> float | None`
+
+Convenience: JS-similarity between two iterables of :class:`lytk.Score`.
+
+### `lilybert_embed(docs: Sequence[str], *, checkpoint: str | Path, device: str='cpu', batch_size: int=16, max_length: int=512, embed_layer: int | None=6) -> np.ndarray`
+
+Embed raw LilyPond ``docs`` with a LilyBERT checkpoint (requires torch).
+
+``embed_layer=6`` reproduces the paper; pass ``None`` for the final layer.
+
+### `frechet_music_distance(x: np.ndarray, y: np.ndarray, *, eps: float=1e-06) -> float`
+
+FMD between two embedding matrices (rows = documents).
+
+``FMD = ||mu_x - mu_y||^2 + Tr(Sigma_x + Sigma_y - 2*sqrt(Sigma_x @ Sigma_y))``.
+
+### `load_documents(paths: Iterable[str | Path], *, min_chars: int=40) -> list[str]`
+
+Read ``.ly`` paths into text, dropping documents shorter than ``min_chars``.
+
+### Constants
+
+- `JS_METRICS`: `('polyphony_rate', 'groove_consistency', 'scale_consistency')`

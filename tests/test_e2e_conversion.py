@@ -38,7 +38,7 @@ _LOADERS = {
 
 
 def _pitch_multiset(score) -> Counter:
-    arr = lytk.to_note_array(score.to_music_document(), RES)
+    arr = lytk.to_note_array(score, RES)
     return Counter(int(p) for p in arr[:, 2])
 
 

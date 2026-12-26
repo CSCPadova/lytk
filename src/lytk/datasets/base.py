@@ -16,24 +16,12 @@ from typing import Any, Callable, Hashable, Iterable, Iterator, Sequence
 import numpy as np
 
 from lytk import _core
-
-# Recognised input extensions → format. Keep in step with `_EXT_FORMAT` in
-# `lytk.cli`; `test_datasets.py` asserts they agree.
-_LY_EXTS = {".ly", ".ily"}
-_XML_EXTS = {".xml", ".musicxml", ".mxl"}
-_MIDI_EXTS = {".mid", ".midi"}
-_ABC_EXTS = {".abc"}
-_KERN_EXTS = {".krn", ".kern"}
-SUPPORTED_EXTENSIONS = _LY_EXTS | _XML_EXTS | _MIDI_EXTS | _ABC_EXTS | _KERN_EXTS
-_FORMAT_OF_EXT = {
-    **dict.fromkeys(_LY_EXTS, "lilypond"),
-    **dict.fromkeys(_XML_EXTS, "musicxml"),
-    **dict.fromkeys(_MIDI_EXTS, "midi"),
-    **dict.fromkeys(_ABC_EXTS, "abc"),
-    **dict.fromkeys(_KERN_EXTS, "humdrum"),
-}
-# Formats a record's text can hold (MIDI is binary).
-TEXT_FORMATS = ("lilypond", "musicxml", "abc", "humdrum")
+from lytk._formats import (
+    FORMAT_OF_EXT as _FORMAT_OF_EXT,
+    SUPPORTED_EXTENSIONS,
+    TEXT_FORMATS,
+    read_scores as _read,
+)
 
 _ON_ERROR = ("raise", "skip", "warn")
 _MOVEMENTS = ("first", "all")
@@ -48,64 +36,20 @@ def _check_choice(name: str, value: str, choices: Sequence[str]) -> str:
     return value
 
 
-def _read(
-    source: str | Path,
-    fmt: str,
-    *,
-    from_text: bool,
-    movements: str,
-    language: str | None,
-    include_paths: Sequence[str] | None,
-    strict: bool,
-    quantize: int | None,
-) -> list:
-    """The documents of a file (``from_text=False``) or of text: its first
-    movement, or all of them. The LilyPond options apply to LilyPond only,
-    ``quantize`` to MIDI only."""
-    every = movements == "all"
-    src = str(source)
-    if fmt == "lilypond":
-        opts: dict[str, Any] = {"language": language, "strict": strict}
-        if include_paths is not None:
-            opts["include_paths"] = [str(p) for p in include_paths]
-        if from_text:
-            if every:
-                scores = _core.from_lilypond_movements_string(src, **opts)
-                return [s.to_music_document() for s in scores]
-            return [_core.from_lilypond_music_string(src, **opts)]
-        if every:
-            return _core.from_lilypond_music_movements(src, **opts)
-        return [_core.from_lilypond_music(src, **opts)]
-    if fmt == "abc":
-        if every:
-            tunes = _core.from_abc_tunes_string(src) if from_text else _core.from_abc_tunes(src)
-            return [t.to_music_document() for t in tunes]
-        score = _core.from_abc_string(src) if from_text else _core.from_abc(src)
-    elif fmt == "musicxml":
-        score = _core.from_musicxml_string(src) if from_text else _core.from_musicxml(src)
-    elif fmt == "humdrum":
-        score = _core.from_humdrum_string(src) if from_text else _core.from_humdrum(src)
-    elif fmt == "midi" and not from_text:
-        score = _core.from_midi(src, quantize=quantize)
-    else:
-        raise ValueError(f"unsupported format: {fmt!r}")
-    return [score.to_music_document()]
-
-
 def load_document(
     path: str | Path,
     *,
     language: str | None = None,
-    include_paths: Sequence[str] | None = None,
+    include_paths: Sequence[str | Path] | None = None,
     strict: bool = False,
     quantize: int | None = None,
-):
-    """Load any supported music file as a :class:`MusicDocument` (its first
+    swing: bool | None = None,
+) -> _core.Score:
+    """Load any supported music file as a :class:`lytk.Score` (its first
     movement).
 
-    LilyPond is parsed directly into the Layer-1 Music tree; every other format
-    is parsed into a Score and lifted. ``language``, ``include_paths`` and
-    ``strict`` are passed to the LilyPond reader, ``quantize`` to the MIDI one.
+    ``language``, ``include_paths`` and ``strict`` are passed to the LilyPond
+    reader, ``quantize`` and ``swing`` to the MIDI reader.
     """
     path = Path(path)
     ext = path.suffix.lower()
@@ -114,7 +58,7 @@ def load_document(
             f"unsupported file extension: {ext!r} ({path}); "
             f"supported: {sorted(SUPPORTED_EXTENSIONS)}"
         )
-    (doc,) = _read(
+    (score,) = _read(
         path,
         _FORMAT_OF_EXT[ext],
         from_text=False,
@@ -123,8 +67,9 @@ def load_document(
         include_paths=include_paths,
         strict=strict,
         quantize=quantize,
+        swing=swing,
     )
-    return doc
+    return score
 
 
 # Representation converters, and their defaults: the cache key normalizes
@@ -136,15 +81,48 @@ _REPRESENTATIONS: dict[str, Callable[..., np.ndarray]] = {
     "piano_roll": _core.to_piano_roll,
 }
 _DEFAULTS: dict[str, dict[str, Any]] = {
-    "note_array": {"resolution": 480},
+    "note_array": {"resolution": 480, "pitch": "sounding"},
     "event_sequence": {
         "resolution": 480,
         "max_time_shift": 100,
         "velocity_bins": 32,
         "encode_velocity": True,
+        "pitch": "sounding",
     },
-    "piano_roll": {"resolution": 480, "encode_velocity": True},
+    "piano_roll": {"resolution": 480, "encode_velocity": True, "pitch": "sounding"},
 }
+_TF_SHAPES: dict[str, tuple[list[int | None], Any]] = {
+    "note_array": ([None, 4], np.int32),
+    "event_sequence": ([None], np.int64),
+    "piano_roll": ([None, 128], np.uint8),
+}
+
+
+class _LytkTorchDataset:
+    """Module-level picklable PyTorch-compatible dataset wrapper so
+    ``DataLoader(..., num_workers > 0)`` works under ``spawn`` and ``fork``."""
+
+    def __init__(
+        self,
+        outer: "Dataset",
+        representation: str,
+        kwargs: dict[str, Any],
+        return_ids: bool,
+    ) -> None:
+        self._outer = outer
+        self._representation = representation
+        self._kwargs = kwargs
+        self._ids = outer.ids if return_ids else None
+
+    def __len__(self) -> int:
+        return len(self._outer)
+
+    def __getitem__(self, i: int):
+        import torch
+
+        arr = self._outer._convert_item(i, self._representation, self._kwargs)
+        tensor = torch.as_tensor(np.asarray(arr))
+        return (tensor, self._ids[i]) if self._ids is not None else tensor
 
 
 def _require_representation(representation: str) -> Callable[..., np.ndarray]:
@@ -198,7 +176,7 @@ def pad_collate(batch: Sequence[Any], pad_value: float = 0.0):
 
 
 class Dataset:
-    """Abstract base: an indexable collection of :class:`MusicDocument` objects.
+    """Abstract base: an indexable collection of :class:`lytk.Score` objects.
 
     Subclasses implement :meth:`__len__` and :meth:`__getitem__`. Everything
     else (representation conversion, metrics, splits, torch/tf adapters) is
@@ -375,8 +353,10 @@ class Dataset:
         """
         if not ratios or any(r < 0 for r in ratios):
             raise ValueError("ratios must be non-empty and non-negative")
-        n = len(self)
         total = float(sum(ratios))
+        if total <= 0:
+            raise ValueError("ratios must sum to a positive number")
+        n = len(self)
         if groups is None:
             indices = list(range(n))
             random.Random(seed).shuffle(indices)
@@ -416,25 +396,12 @@ class Dataset:
         dataset does not materialise the whole corpus in memory.
         """
         try:
-            import torch
-            from torch.utils.data import Dataset as TorchDataset
+            import torch  # noqa: F401
         except ImportError as exc:  # pragma: no cover - optional dep
             raise ImportError("PyTorch is required for to_pytorch_dataset()") from exc
 
         _require_representation(representation)  # validate the name up front
-        outer = self
-        ids = self.ids if return_ids else None
-
-        class _LytkTorchDataset(TorchDataset):
-            def __len__(self) -> int:
-                return len(outer)
-
-            def __getitem__(self, i: int):
-                arr = outer._convert_item(i, representation, kwargs)
-                tensor = torch.as_tensor(np.asarray(arr))
-                return (tensor, ids[i]) if ids is not None else tensor
-
-        return _LytkTorchDataset()
+        return _LytkTorchDataset(self, representation, dict(kwargs), return_ids)
 
     def to_tensorflow_dataset(
         self, representation: str = "note_array", *, return_ids: bool = False, **kwargs: Any
@@ -460,14 +427,8 @@ class Dataset:
             for i, arr in outer._iter_converted(representation, kwargs):
                 yield (np.asarray(arr), ids[i]) if ids is not None else np.asarray(arr)
 
-        # One probe item derives the tensor spec: one item, not the whole
-        # dataset (and it warms the cache).
-        probe = next(self._iter_converted(representation, kwargs), None)
-        if probe is not None:
-            arr = np.asarray(probe[1])
-            spec = tf.TensorSpec(shape=[None] * arr.ndim, dtype=arr.dtype)
-        else:  # pragma: no cover - empty dataset
-            spec = tf.TensorSpec(shape=[None], dtype=tf.int32)
+        shape, np_dtype = _TF_SHAPES[representation]
+        spec: Any = tf.TensorSpec(shape=shape, dtype=tf.as_dtype(np_dtype))
         if ids is not None:
             spec = (spec, tf.TensorSpec(shape=(), dtype=tf.string))
         return tf.data.Dataset.from_generator(_gen, output_signature=spec)
@@ -530,6 +491,7 @@ class Dataset:
         *,
         batch_size: int = 1,
         shuffle: bool = False,
+        shuffle_buffer_size: int = 1024,
         pad_value: float = 0.0,
         return_ids: bool = False,
         representation_kwargs: dict[str, Any] | None = None,
@@ -565,9 +527,8 @@ class Dataset:
             dtype = base.element_spec.dtype
             with_lengths = base.map(lambda item: (item, tf.shape(item)[0]))
         if shuffle:
-            # Bounded by the dataset size: items are converted lazily, so the
-            # buffer holds arrays, not documents.
-            with_lengths = with_lengths.shuffle(buffer_size=max(len(self), 1))
+            buf = min(max(len(self), 1), max(int(shuffle_buffer_size), 1))
+            with_lengths = with_lengths.shuffle(buffer_size=buf)
         # Cast through numpy: every representation is an integer dtype
         # (int64 events, int32 note arrays, uint8 rolls) and TensorFlow refuses
         # to build an int constant from the float default, unlike torch.
@@ -644,6 +605,12 @@ class _SourceDataset(Dataset):
         # With movements="all": (source index, movement index) per item.
         self._items: list[tuple[int, int]] | None = None
         self._last: tuple[int, list] | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Drop the transient last-read cache before pickling across DataLoader workers.
+        state = self.__dict__.copy()
+        state["_last"] = None
+        return state
 
     # A source is a file or a record; subclasses say how many there are, what
     # identifies one, and how to read it.
@@ -783,7 +750,9 @@ class FolderDataset(_SourceDataset):
         return self._rel[source]
 
     def _source_bytes(self, source: int) -> bytes:
-        return self.paths[source].read_bytes()
+        path = self.paths[source]
+        fmt = _FORMAT_OF_EXT.get(path.suffix.lower(), "")
+        return fmt.encode("utf-8") + b"\0" + path.read_bytes()
 
     def _read_source(self, source: int, movements: str) -> list:
         path = self.paths[source]

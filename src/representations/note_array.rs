@@ -5,11 +5,9 @@
 //! integer time steps and `resolution` is the number of time steps per
 //! quarter note. This mirrors `muspy`'s note representation.
 //!
-//! `to_note_array` flattens the Music tree to absolute time, unfolding repeats
-//! and resolving simultaneity, grace notes and tuplets. `from_note_array`
-//! reconstructs a Music tree whose flattening reproduces the same rows exactly
-//! (onset/duration/pitch are exact; velocity is exact when it round-trips
-//! through the dynamics map, otherwise banded).
+//! `to_note_array` flattens a [`Score`] to absolute time, unfolding repeats
+//! and resolving simultaneity, grace notes, tuplets and ties. `from_note_array`
+//! reconstructs a [`Score`] whose flattening reproduces the same rows exactly.
 
 use std::collections::HashMap;
 
@@ -18,11 +16,13 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::dynamics_velocity::{
     lilypond_dynamic, lilypond_velocity, LILYPOND_DEFAULT_VELOCITY,
 };
-use crate::ir::annotation::Annotation;
-use crate::ir::articulation::DynamicMark;
+use crate::ir::articulation::{DynamicMark, Placement, StartStop, TieEvent};
 use crate::ir::duration::{Duration, Frac};
-use crate::ir::music::{Music, MusicDocument};
-use crate::ir::pitch::{Pitch, PitchStep};
+use crate::ir::note::{Note, VoiceElement};
+use crate::ir::part::Part;
+use crate::ir::pitch::Pitch;
+use crate::ir::score::{PlayedBars, Score, ScoreChild};
+use crate::ir::timeline::{split_tied, Grid, Timeline};
 
 /// Default time steps per quarter note. High enough that standard note values
 /// (down to 128th notes and simple tuplets) land on integer ticks.
@@ -68,7 +68,7 @@ impl NoteArray {
     }
 }
 
-/// A note collected during the tree walk, timed in whole-note `Frac` units.
+/// A note collected during the walk, timed in whole-note `Frac` units.
 struct FlatNote {
     onset: Frac,
     duration: Frac,
@@ -79,74 +79,42 @@ struct FlatNote {
 /// Convert a whole-note `Frac` time to integer time steps for the given
 /// resolution (time steps per quarter note). Rounds to nearest.
 fn frac_to_steps(t: Frac, resolution: u16) -> u32 {
-    // quarter = 1/4 whole, so steps = t * 4 * resolution, computed in i128 so
-    // no numerator or denominator the IR holds can overflow it.
+    let resolution = resolution.max(1);
     let num = i128::from(*t.numer()) * 4 * i128::from(resolution);
     let den = i128::from(*t.denom());
-    // Rounded integer division for non-negative values, saturating at u32.
     ((num * 2 + den) / (den * 2)).clamp(0, i128::from(u32::MAX)) as u32
 }
 
 /// Inverse of [`frac_to_steps`].
 fn steps_to_frac(steps: u32, resolution: u16) -> Frac {
-    Frac::new(steps as i64, 4 * resolution as i64)
+    Frac::new(steps as i64, 4 * resolution.max(1) as i64)
 }
 
-/// Build a [`Pitch`] from a MIDI number using sharp spelling.
-fn pitch_from_midi(midi: u8) -> Pitch {
-    // C at octave -1 is MIDI 0; transposing spells the target with sharps.
-    Pitch::new(PitchStep::C, -1).transposed(midi as i32)
-}
-
-/// What the walk carries along a voice: the velocity of the dynamic in
-/// force (LilyPond's table, as the MIDI export plays it) and the
-/// transposition (semitones from written to sounding pitch).
-#[derive(Clone, Copy)]
-struct Perf {
-    vel: u8,
-    transpose: i32,
-    /// Whether transpositions apply (sounding pitch) or not (written).
-    sounding: bool,
-}
-
-/// Update the running velocity from a note/chord's dynamic annotations.
-fn apply_dynamics(vel: &mut u8, annotations: &[Annotation]) {
-    for ann in annotations {
-        if let Annotation::Dynamic(DynamicMark { sign, .. }) = ann {
-            *vel = lilypond_velocity(sign);
-        }
-    }
+fn has_tie_start(ties: &[TieEvent]) -> bool {
+    ties.iter().any(|t| t.tie_type == StartStop::Start)
 }
 
 /// Emit a note row, collapsing tie chains into a single sounding note.
 ///
-/// Tie conventions differ across import paths — the lift path (MusicXML/MIDI)
-/// marks the first segment `TieStart` and the continuation `TieStop`, while ABC
-/// (and the LilyPond `~`) mark only `TieStart` on the first segment. So fusion
-/// is *forward-looking*: a pitch with an open tie is extended by the next
-/// same-pitch note regardless of whether that note carries `TieStop`. `open`
-/// maps a MIDI pitch to the index (in `out`) of the note currently absorbing
-/// its tie continuation, and is scoped per simultaneous voice so ties never
-/// cross voices. Mirrors the chain-collapsing rule in `ir_to_midi`'s
-/// `tie_flags`.
+/// Forward-looking fusion: a pitch with an open tie is extended by the next
+/// same-pitch note starting where it ended, regardless of whether that note
+/// carries `TieStop`. `open` is scoped per voice so ties never cross voices.
 fn emit_or_fuse(
     pitch: i32,
     dur: Frac,
     velocity: u8,
     time: Frac,
-    has_start: bool,
+    tie_starts: bool,
     open: &mut HashMap<i32, usize>,
     out: &mut Vec<FlatNote>,
 ) {
-    // Continuation of an open tie — only where the held note ends: extend it,
-    // don't re-articulate.
     let held = open
         .get(&pitch)
         .copied()
         .filter(|&idx| out[idx].onset + out[idx].duration == time);
     if let Some(idx) = held {
         out[idx].duration += dur;
-        if !has_start {
+        if !tie_starts {
             open.remove(&pitch);
         }
     } else {
@@ -157,8 +125,7 @@ fn emit_or_fuse(
             pitch,
             velocity,
         });
-        // A new note of the pitch ends whatever tie was left dangling.
-        if has_start {
+        if tie_starts {
             open.insert(pitch, idx);
         } else {
             open.remove(&pitch);
@@ -166,213 +133,187 @@ fn emit_or_fuse(
     }
 }
 
-/// The velocity a note was played with, when it carries one (MIDI import,
-/// MusicXML `<note dynamics>`); it wins over the running dynamic.
-fn own_velocity(annotations: &[Annotation]) -> Option<u8> {
-    annotations.iter().find_map(|a| match a {
-        Annotation::Velocity(v) => Some(*v),
-        _ => None,
-    })
-}
-
-/// Whether an annotation list opens a tie.
-fn has_tie_start(annotations: &[Annotation]) -> bool {
-    annotations.contains(&Annotation::TieStart)
-}
-
-/// Recursively flatten `music` into absolute-timed notes. `time` is the start
-/// position (whole-note `Frac`); returns the end position. `perf` carries the
-/// dynamic and the transposition in force along the walk.
-fn walk(
-    music: &Music,
-    time: Frac,
-    perf: &mut Perf,
-    open: &mut HashMap<i32, usize>,
-    out: &mut Vec<FlatNote>,
-) -> Frac {
-    match music {
-        Music::Sequential(items) => {
-            let mut t = time;
-            for m in items {
-                t = walk(m, t, perf, open, out);
-            }
-            t
-        }
-        Music::Simultaneous(items) => {
-            // Each branch starts at the same time; the block ends at the
-            // latest branch end. A tie from before may end in any branch (a
-            // bar that splits into voices), and one may run on after it: the
-            // ties the branches close and open are the block's.
-            // Each branch starts with the block's dynamic and transposition
-            // (a part's dynamics don't reach the next part); the first
-            // branch, the voice that goes on, carries its own on after it.
-            let mut end = time;
-            let mut closed: Vec<i32> = Vec::new();
-            let mut opened: HashMap<i32, usize> = HashMap::new();
-            let entry = *perf;
-            let mut after: Option<Perf> = None;
-            for m in items {
-                let mut branch = entry;
-                let mut branch_open = open.clone();
-                let held: Vec<(i32, usize, Frac)> = open
-                    .iter()
-                    .map(|(p, &i)| (*p, i, out[i].duration))
-                    .collect();
-                let e = walk(m, time, &mut branch, &mut branch_open, out);
-                after.get_or_insert(branch);
-                // A tie this branch carried on and ended (another voice's note
-                // of the same pitch doesn't end it).
-                closed.extend(
-                    held.iter()
-                        .filter(|(p, i, d)| out[*i].duration > *d && branch_open.get(p) != Some(i))
-                        .map(|(p, ..)| *p),
-                );
-                opened.extend(
-                    branch_open
-                        .into_iter()
-                        .filter(|(p, idx)| open.get(p) != Some(idx)),
-                );
-                if e > end {
-                    end = e;
-                }
-            }
-            for p in closed {
-                open.remove(&p);
-            }
-            open.extend(opened);
-            if let Some(a) = after {
-                *perf = a;
-            }
-            end
-        }
-        Music::Context { content, .. }
-        | Music::Variable { content, .. }
-        | Music::Tuplet { content, .. } => walk(content, time, perf, open, out),
-        Music::Grace { content, .. } => {
-            // Grace notes do not consume time; they sound at `time`.
-            walk(content, time, perf, open, out);
-            time
-        }
-        Music::Note {
-            pitch,
-            duration,
-            annotations,
-        } => {
-            apply_dynamics(&mut perf.vel, annotations);
-            let dur = duration.actual_duration();
-            emit_or_fuse(
-                pitch.midi_number() + perf.transpose,
-                dur,
-                own_velocity(annotations).unwrap_or(perf.vel),
-                time,
-                has_tie_start(annotations),
-                open,
-                out,
-            );
-            time + dur
-        }
-        Music::Chord {
-            pitches,
-            duration,
-            annotations,
-        } => {
-            apply_dynamics(&mut perf.vel, annotations);
-            let dur = duration.actual_duration();
-            // A chord-level tie ties every pitch; a pitch may also carry its own.
-            let chord_tie = has_tie_start(annotations);
-            for (p, pitch_anns) in pitches {
-                emit_or_fuse(
-                    p.midi_number() + perf.transpose,
-                    dur,
-                    own_velocity(pitch_anns)
-                        .or(own_velocity(annotations))
-                        .unwrap_or(perf.vel),
-                    time,
-                    chord_tie || has_tie_start(pitch_anns),
-                    open,
-                    out,
-                );
-            }
-            time + dur
-        }
-        Music::Rest { duration, .. } | Music::Skip { duration } => {
-            time + duration.actual_duration()
-        }
-        Music::Repeat {
-            count,
-            body,
-            alternatives,
-            ..
-        } => walk_repeat(*count, body, alternatives, time, perf, open, out),
-        // A dynamic between notes (a MusicXML direction) sets the level.
-        Music::Direction(d) => {
-            if let Some(dm) = &d.dynamic {
-                perf.vel = lilypond_velocity(&dm.sign);
-            }
-            time
-        }
-        Music::Transposition(t) => {
-            if perf.sounding {
-                perf.transpose = t.semitones();
-            }
-            time
-        }
-        // Attribute events / directions carry no notes and no time.
-        _ => time,
-    }
-}
-
-/// Unfold a repeat into its played sequence. With alternatives, repetition `i`
-/// plays the body followed by alternative `min(i, last)`; without, the body is
-/// played `count` times.
-fn walk_repeat(
-    count: u16,
-    body: &Music,
-    alternatives: &[Music],
-    time: Frac,
-    perf: &mut Perf,
-    open: &mut HashMap<i32, usize>,
-    out: &mut Vec<FlatNote>,
-) -> Frac {
-    let reps = count.max(1) as usize;
-    let mut t = time;
-    if alternatives.is_empty() {
-        for _ in 0..reps {
-            t = walk(body, t, perf, open, out);
-        }
-    } else {
-        for i in 0..reps {
-            t = walk(body, t, perf, open, out);
-            let alt = &alternatives[i.min(alternatives.len() - 1)];
-            t = walk(alt, t, perf, open, out);
-        }
-    }
-    t
-}
-
-/// Encode a Music document as a [`NoteArray`] at the given resolution
-/// (time steps per quarter note). Pitches are sounding pitches: a B♭
-/// clarinet's written D is a C.
-pub fn to_note_array(doc: &MusicDocument, resolution: u16) -> NoteArray {
-    to_note_array_pitched(doc, resolution, true)
+/// Encode a [`Score`] as a [`NoteArray`] at the given resolution (time steps
+/// per quarter note). Pitches are sounding pitches: a B♭ clarinet's written D
+/// is a C.
+pub fn to_note_array(score: &Score, resolution: u16) -> NoteArray {
+    to_note_array_pitched(score, resolution, true)
 }
 
 /// [`to_note_array`], with written pitches when `sounding` is false.
-pub fn to_note_array_pitched(doc: &MusicDocument, resolution: u16, sounding: bool) -> NoteArray {
+pub fn to_note_array_pitched(score: &Score, resolution: u16, sounding: bool) -> NoteArray {
+    let resolution = resolution.max(1);
+    let score = crate::ir::voice::settled(crate::ir::marks::sunk(score));
+    let parts = score.parts();
+    let bars = PlayedBars::new(&parts, true);
     let mut flat: Vec<FlatNote> = Vec::new();
-    let mut perf = Perf {
-        vel: DEFAULT_VELOCITY,
-        transpose: 0,
-        sounding,
-    };
-    let mut open: HashMap<i32, usize> = HashMap::new();
-    walk(
-        &doc.music,
-        Frac::from_integer(0),
-        &mut perf,
-        &mut open,
-        &mut flat,
-    );
+    let zero = Frac::from_integer(0);
+
+    for part in &parts {
+        let staves = part.staves.max(1);
+        let mut transpose = 0i32;
+        // Staff-level running dynamics from unvoiced Measure.directions.
+        let mut staff_vel: HashMap<u8, u8> = HashMap::new();
+        // Voice-level running dynamics (updated by both unvoiced staff
+        // directions and voiced dynamics sunk onto notes/rests).
+        let mut voice_vel: HashMap<u8, u8> = HashMap::new();
+        // Open ties per voice number.
+        let mut voice_open: HashMap<u8, HashMap<i32, usize>> = HashMap::new();
+        // Consecutive grace notes anchored at the same onset (including across
+        // a measure boundary) step sequentially from that onset.
+        let mut voice_grace: HashMap<u8, (Frac, Frac)> = HashMap::new();
+
+        for (step, &mi) in bars.order.iter().enumerate() {
+            let Some(m) = part.measures.get(mi) else {
+                continue;
+            };
+            let bar_start = bars.start[step];
+            if sounding {
+                if let Some(t) = m.attributes.as_ref().and_then(|a| a.transpose.as_ref()) {
+                    transpose = t.semitones();
+                }
+            }
+
+            // Unvoiced dynamic directions in this bar, sorted by offset.
+            let mut unvoiced: Vec<(Frac, u8, u8)> = m
+                .directions
+                .iter()
+                .filter(|d| d.voice.is_none())
+                .filter_map(|d| {
+                    d.dynamic
+                        .as_ref()
+                        .map(|dm| (d.offset, d.staff, lilypond_velocity(&dm.sign)))
+                })
+                .collect();
+            unvoiced.sort_by_key(|(off, _, _)| *off);
+
+            for v in &m.voices {
+                let v_staff = v.staff().unwrap_or(1);
+                let mut vel = voice_vel
+                    .get(&v.number)
+                    .copied()
+                    .or_else(|| staff_vel.get(&v_staff).copied())
+                    .or_else(|| staff_vel.get(&0).copied())
+                    .unwrap_or(DEFAULT_VELOCITY);
+                let open = voice_open.entry(v.number).or_default();
+
+                // Directions applying to this voice's staff.
+                let staff_dyns: Vec<(Frac, u8)> = unvoiced
+                    .iter()
+                    .filter(|(_, s, _)| staves <= 1 || *s == 0 || *s == v_staff)
+                    .map(|(off, _, vel)| (*off, *vel))
+                    .collect();
+                let mut di = 0usize;
+                let mut cursor = zero;
+
+                for elem in &v.elements {
+                    while di < staff_dyns.len() && staff_dyns[di].0 <= cursor {
+                        vel = staff_dyns[di].1;
+                        di += 1;
+                    }
+                    let at = bar_start + cursor;
+                    if !elem.is_grace() {
+                        voice_grace.remove(&v.number);
+                    }
+                    match elem {
+                        VoiceElement::Note(n) => {
+                            for dm in &n.dynamics {
+                                vel = lilypond_velocity(&dm.sign);
+                            }
+                            let dur = n.duration.actual_duration();
+                            let v_out = n.velocity.unwrap_or(vel);
+                            if n.is_grace {
+                                let g_at = match voice_grace.get(&v.number) {
+                                    Some(&(anchor, next)) if anchor == at => next,
+                                    _ => at,
+                                };
+                                emit_or_fuse(
+                                    n.pitch.midi_number() + transpose,
+                                    dur,
+                                    v_out,
+                                    g_at,
+                                    has_tie_start(&n.ties),
+                                    open,
+                                    &mut flat,
+                                );
+                                voice_grace.insert(v.number, (at, g_at + dur));
+                            } else {
+                                emit_or_fuse(
+                                    n.pitch.midi_number() + transpose,
+                                    dur,
+                                    v_out,
+                                    at,
+                                    has_tie_start(&n.ties),
+                                    open,
+                                    &mut flat,
+                                );
+                                cursor += dur;
+                            }
+                        }
+                        VoiceElement::Chord(c) => {
+                            let is_grace = c.notes.iter().any(|n| n.is_grace);
+                            for n in &c.notes {
+                                for dm in &n.dynamics {
+                                    vel = lilypond_velocity(&dm.sign);
+                                }
+                            }
+                            let dur = c.duration.actual_duration();
+                            let chord_own_vel = c.notes.iter().find_map(|n| n.velocity);
+                            let g_at = if is_grace {
+                                match voice_grace.get(&v.number) {
+                                    Some(&(anchor, next)) if anchor == at => next,
+                                    _ => at,
+                                }
+                            } else {
+                                at
+                            };
+                            for n in &c.notes {
+                                let v_out = n.velocity.or(chord_own_vel).unwrap_or(vel);
+                                emit_or_fuse(
+                                    n.pitch.midi_number() + transpose,
+                                    dur,
+                                    v_out,
+                                    if is_grace { g_at } else { at },
+                                    has_tie_start(&n.ties),
+                                    open,
+                                    &mut flat,
+                                );
+                            }
+                            if is_grace {
+                                voice_grace.insert(v.number, (at, g_at + dur));
+                            } else {
+                                cursor += dur;
+                            }
+                        }
+                        VoiceElement::Rest(r) => {
+                            for dm in &r.dynamics {
+                                vel = lilypond_velocity(&dm.sign);
+                            }
+                            cursor += r.duration.actual_duration();
+                        }
+                    }
+                }
+                while di < staff_dyns.len() {
+                    vel = staff_dyns[di].1;
+                    di += 1;
+                }
+                voice_vel.insert(v.number, vel);
+            }
+
+            // Advance staff-level velocity for any voices that didn't appear
+            // in this bar (or enter in a later bar).
+            for &(_, s, vel) in &unvoiced {
+                if s == 0 || staves <= 1 {
+                    staff_vel.insert(0, vel);
+                    for st in 1..=staves {
+                        staff_vel.insert(st, vel);
+                    }
+                } else {
+                    staff_vel.insert(s, vel);
+                }
+            }
+        }
+    }
 
     let mut notes: Vec<NoteRow> = flat
         .iter()
@@ -388,80 +329,97 @@ pub fn to_note_array_pitched(doc: &MusicDocument, resolution: u16, sounding: boo
     NoteArray { resolution, notes }
 }
 
-/// Reconstruct a Music document from a [`NoteArray`].
+/// Reconstruct a [`Score`] from a [`NoteArray`].
 ///
-/// Each note becomes its own parallel branch `Skip(onset) · Note(duration)`,
-/// so `to_note_array` recovers the exact same rows. Each velocity is kept
-/// exactly (an [`Annotation::Velocity`]); a note away from the default also
-/// gets the nearest dynamic mark, for notation. The output is faithful to the
-/// played content, not idiomatic notation.
-pub fn from_note_array(arr: &NoteArray) -> MusicDocument {
-    let branches: Vec<Music> = arr
-        .notes
-        .iter()
-        .map(|n| {
-            let mut seq: Vec<Music> = Vec::new();
-            if n.onset > 0 {
-                seq.push(Music::Skip {
-                    duration: Duration::new(steps_to_frac(n.onset, arr.resolution)),
-                });
-            }
-            let mut annotations = Vec::new();
-            if n.velocity != DEFAULT_VELOCITY {
-                annotations.push(Annotation::Dynamic(DynamicMark {
-                    sign: lilypond_dynamic(n.velocity),
-                    placement: Default::default(),
-                }));
-                annotations.push(Annotation::Velocity(n.velocity));
-            }
-            seq.push(Music::Note {
-                pitch: pitch_from_midi(n.pitch),
-                duration: Duration::new(steps_to_frac(n.duration, arr.resolution)),
-                annotations,
-            });
-            Music::Sequential(seq)
-        })
-        .collect();
+/// Notes are placed at their exact fractional onsets on a positioned
+/// [`Timeline`] and split into 4/4 bars (tying notes across barlines), so
+/// `to_note_array` recovers the exact same rows. Each velocity is kept on
+/// `Note.velocity`, and notes away from the default also carry the nearest
+/// dynamic mark for notation.
+pub fn from_note_array(arr: &NoteArray) -> Score {
+    let resolution = arr.resolution.max(1);
+    if arr.notes.is_empty() {
+        return Score::new();
+    }
+    let mut tl = Timeline::default();
+    let mut sorted = arr.notes.clone();
+    sorted.sort_by_key(|n| (n.onset, n.pitch, n.duration, n.velocity));
 
-    MusicDocument::new(Music::Simultaneous(branches))
+    let has_non_default_vel = sorted.iter().any(|n| n.velocity != DEFAULT_VELOCITY);
+    for n in &sorted {
+        let on = steps_to_frac(n.onset, resolution);
+        let dur = Duration::new(steps_to_frac(n.duration, resolution));
+        let mut note = Note::new(Pitch::from_midi(n.pitch, true), dur);
+        if has_non_default_vel {
+            note.velocity = Some(n.velocity);
+        }
+        if n.velocity != DEFAULT_VELOCITY {
+            note.dynamics.push(DynamicMark {
+                sign: lilypond_dynamic(n.velocity),
+                placement: Placement::Unspecified,
+            });
+        }
+        tl.place_run(1, on, vec![VoiceElement::Note(Box::new(note))]);
+    }
+
+    let grid = Grid::build_tied(std::iter::once(&tl));
+    let mut part = Part::new("P1");
+    part.name = "Part 1".to_string();
+    part.measures = split_tied(tl, &grid);
+
+    let mut score = Score::new();
+    score.children.push(ScoreChild::Part(part));
+    crate::ir::marks::hoist(&mut score);
+    score
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::articulation::DynamicType;
-    use crate::ir::music::{ContextType, RepeatType};
+    use crate::ir::direction::{
+        Barline, BarlineLocation, BarlineType, EndingType, RepeatDirection,
+    };
+    use crate::ir::measure::Measure;
+    use crate::ir::note::{Chord, Rest};
+    use crate::ir::pitch::PitchStep;
+    use crate::ir::voice::Voice;
 
-    fn note(step: PitchStep, octave: i32, dur: Duration) -> Music {
-        Music::Note {
-            pitch: Pitch::new(step, octave),
-            duration: dur,
-            annotations: vec![],
-        }
+    fn note_elem(step: PitchStep, octave: i32, dur: Duration) -> VoiceElement {
+        VoiceElement::Note(Box::new(Note::new(Pitch::new(step, octave), dur)))
     }
 
-    fn doc(music: Music) -> MusicDocument {
-        MusicDocument::new(music)
+    fn single_bar(voices: Vec<Voice>) -> Score {
+        let mut m = Measure::new(1);
+        m.voices = voices;
+        let mut p = Part::new("P1");
+        p.measures.push(m);
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+        crate::ir::marks::hoist(&mut s);
+        s
+    }
+
+    fn voice_score(elems: Vec<VoiceElement>) -> Score {
+        let mut v = Voice::new(1);
+        v.elements = elems;
+        single_bar(vec![v])
     }
 
     #[test]
     fn test_simple_melody_onsets_and_durations() {
-        // c'4 d'4 e'4 f'4 in a staff.
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::D, 4, Duration::quarter()),
-            note(PitchStep::E, 4, Duration::quarter()),
-            note(PitchStep::F, 4, Duration::quarter()),
-        ])
-        .in_context(ContextType::Staff, None);
+        let s = voice_score(vec![
+            note_elem(PitchStep::C, 4, Duration::quarter()),
+            note_elem(PitchStep::D, 4, Duration::quarter()),
+            note_elem(PitchStep::E, 4, Duration::quarter()),
+            note_elem(PitchStep::F, 4, Duration::quarter()),
+        ]);
 
-        let arr = to_note_array(&doc(m), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 4);
-        // Quarter note = 480 steps; onsets at 0, 480, 960, 1440.
         let onsets: Vec<u32> = arr.notes.iter().map(|n| n.onset).collect();
         assert_eq!(onsets, vec![0, 480, 960, 1440]);
         assert!(arr.notes.iter().all(|n| n.duration == 480));
-        // Pitches C4=60, D4=62, E4=64, F4=65.
         let pitches: Vec<u8> = arr.notes.iter().map(|n| n.pitch).collect();
         assert_eq!(pitches, vec![60, 62, 64, 65]);
         assert_eq!(arr.length(), 1920);
@@ -469,33 +427,29 @@ mod tests {
 
     #[test]
     fn test_rest_and_skip_advance_time() {
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            Music::Rest {
-                duration: Duration::quarter(),
-                is_measure_rest: false,
-            },
-            note(PitchStep::E, 4, Duration::quarter()),
+        let s = voice_score(vec![
+            note_elem(PitchStep::C, 4, Duration::quarter()),
+            VoiceElement::Rest(Rest::new(Duration::quarter())),
+            note_elem(PitchStep::E, 4, Duration::quarter()),
         ]);
-        let arr = to_note_array(&doc(m), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 2);
         assert_eq!(arr.notes[0].onset, 0);
-        // Second note starts after note + rest = 960.
         assert_eq!(arr.notes[1].onset, 960);
     }
 
     #[test]
     fn test_chord_notes_share_onset() {
-        let m = Music::Chord {
-            pitches: vec![
-                (Pitch::new(PitchStep::C, 4), vec![]),
-                (Pitch::new(PitchStep::E, 4), vec![]),
-                (Pitch::new(PitchStep::G, 4), vec![]),
+        let chord = Chord::new(
+            Duration::half(),
+            vec![
+                Note::new(Pitch::new(PitchStep::C, 4), Duration::half()),
+                Note::new(Pitch::new(PitchStep::E, 4), Duration::half()),
+                Note::new(Pitch::new(PitchStep::G, 4), Duration::half()),
             ],
-            duration: Duration::half(),
-            annotations: vec![],
-        };
-        let arr = to_note_array(&doc(m), 480);
+        );
+        let s = voice_score(vec![VoiceElement::Chord(chord)]);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 3);
         assert!(arr.notes.iter().all(|n| n.onset == 0));
         assert!(arr.notes.iter().all(|n| n.duration == 960));
@@ -505,17 +459,16 @@ mod tests {
 
     #[test]
     fn test_simultaneous_voices_overlap() {
-        // Two parallel voices: { c'2 } and { e'4 g'4 }.
-        let m = Music::Simultaneous(vec![
-            Music::Sequential(vec![note(PitchStep::C, 4, Duration::half())]),
-            Music::Sequential(vec![
-                note(PitchStep::E, 4, Duration::quarter()),
-                note(PitchStep::G, 4, Duration::quarter()),
-            ]),
-        ]);
-        let arr = to_note_array(&doc(m), 480);
+        let mut v1 = Voice::new(1);
+        v1.elements = vec![note_elem(PitchStep::C, 4, Duration::half())];
+        let mut v2 = Voice::new(2);
+        v2.elements = vec![
+            note_elem(PitchStep::E, 4, Duration::quarter()),
+            note_elem(PitchStep::G, 4, Duration::quarter()),
+        ];
+        let s = single_bar(vec![v1, v2]);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 3);
-        // C4 (onset 0, dur 960), E4 (onset 0, dur 480), G4 (onset 480, dur 480).
         let rows: Vec<(u32, u32, u8)> = arr
             .notes
             .iter()
@@ -528,84 +481,87 @@ mod tests {
 
     #[test]
     fn test_tuplet_durations() {
-        // \tuplet 3/2 { c'8 d'8 e'8 } — three triplet eighths fill a quarter.
         let mut e = Duration::eighth();
         e.tuplet_actual = 3;
         e.tuplet_normal = 2;
-        let m = Music::Tuplet {
-            normal: 2,
-            actual: 3,
-            content: Box::new(Music::Sequential(vec![
-                note(PitchStep::C, 4, e.clone()),
-                note(PitchStep::D, 4, e.clone()),
-                note(PitchStep::E, 4, e),
-            ])),
-        };
-        let arr = to_note_array(&doc(m), 480);
+        let s = voice_score(vec![
+            note_elem(PitchStep::C, 4, e.clone()),
+            note_elem(PitchStep::D, 4, e.clone()),
+            note_elem(PitchStep::E, 4, e),
+        ]);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 3);
-        // Each triplet eighth = 480/3 = 160 steps; total = quarter = 480.
         assert!(arr.notes.iter().all(|n| n.duration == 160));
         assert_eq!(arr.length(), 480);
     }
 
     #[test]
     fn test_grace_note_shares_onset_no_time() {
-        // \grace c'8 d'4 — grace sounds at the main note's onset, consumes no time.
-        let m = Music::Sequential(vec![
-            Music::Grace {
-                content: Box::new(note(PitchStep::C, 5, Duration::eighth())),
-                slash: true,
-            },
-            note(PitchStep::D, 4, Duration::quarter()),
-            note(PitchStep::E, 4, Duration::quarter()),
+        let mut grace = Note::new(Pitch::new(PitchStep::C, 5), Duration::eighth());
+        grace.is_grace = true;
+        grace.grace_slash = true;
+        let s = voice_score(vec![
+            VoiceElement::Note(Box::new(grace)),
+            note_elem(PitchStep::D, 4, Duration::quarter()),
+            note_elem(PitchStep::E, 4, Duration::quarter()),
         ]);
-        let arr = to_note_array(&doc(m), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 3);
-        // Grace C5 (onset 0) and main D4 (onset 0) share onset; E4 at 480.
         let onsets: Vec<u32> = arr.notes.iter().map(|n| n.onset).collect();
         assert_eq!(onsets, vec![0, 0, 480]);
     }
 
     #[test]
     fn test_dynamics_set_velocity() {
-        let mut soft = note(PitchStep::C, 4, Duration::quarter());
-        if let Music::Note { annotations, .. } = &mut soft {
-            annotations.push(Annotation::Dynamic(DynamicMark {
-                sign: DynamicType::Ppp,
-                placement: Default::default(),
-            }));
-        }
-        let mut loud = note(PitchStep::D, 4, Duration::quarter());
-        if let Music::Note { annotations, .. } = &mut loud {
-            annotations.push(Annotation::Dynamic(DynamicMark {
-                sign: DynamicType::Fff,
-                placement: Default::default(),
-            }));
-        }
-        // Third note inherits the running (loud) velocity.
-        let plain = note(PitchStep::E, 4, Duration::quarter());
+        let mut soft = Note::new(Pitch::new(PitchStep::C, 4), Duration::quarter());
+        soft.dynamics.push(DynamicMark {
+            sign: DynamicType::Ppp,
+            placement: Default::default(),
+        });
+        let mut loud = Note::new(Pitch::new(PitchStep::D, 4), Duration::quarter());
+        loud.dynamics.push(DynamicMark {
+            sign: DynamicType::Fff,
+            placement: Default::default(),
+        });
+        let plain = Note::new(Pitch::new(PitchStep::E, 4), Duration::quarter());
+        let s = voice_score(vec![
+            VoiceElement::Note(Box::new(soft)),
+            VoiceElement::Note(Box::new(loud)),
+            VoiceElement::Note(Box::new(plain)),
+        ]);
 
-        let arr = to_note_array(&doc(Music::Sequential(vec![soft, loud, plain])), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 3);
-        // Sorted by onset; ppp << fff and the third stays loud.
         assert!(arr.notes[0].velocity < arr.notes[1].velocity);
         assert_eq!(arr.notes[1].velocity, arr.notes[2].velocity);
     }
 
     #[test]
     fn test_repeat_unfolds() {
-        // \repeat volta 3 { c'4 } → three notes at 0, 480, 960.
-        let m = Music::Repeat {
-            repeat_type: RepeatType::Volta,
-            count: 3,
-            body: Box::new(Music::Sequential(vec![note(
-                PitchStep::C,
-                4,
-                Duration::quarter(),
-            )])),
-            alternatives: vec![],
-        };
-        let arr = to_note_array(&doc(m), 480);
+        let mut m = Measure::new(1);
+        m.left_barline = Some(Barline {
+            style: BarlineType::RepeatForward,
+            location: BarlineLocation::Left,
+            repeat_direction: Some(RepeatDirection::Forward),
+            repeat_times: Some(3),
+            ..Default::default()
+        });
+        m.right_barline = Some(Barline {
+            style: BarlineType::RepeatBackward,
+            location: BarlineLocation::Right,
+            repeat_direction: Some(RepeatDirection::Backward),
+            ..Default::default()
+        });
+        let mut v = Voice::new(1);
+        v.elements
+            .push(note_elem(PitchStep::C, 4, Duration::quarter()));
+        m.voices.push(v);
+        let mut p = Part::new("P1");
+        p.measures.push(m);
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 3);
         let onsets: Vec<u32> = arr.notes.iter().map(|n| n.onset).collect();
         assert_eq!(onsets, vec![0, 480, 960]);
@@ -613,110 +569,156 @@ mod tests {
 
     #[test]
     fn test_repeat_with_alternatives_unfolds() {
-        // \repeat volta 2 { c'4 } \alternative { { d'4 } { e'4 } }
-        // → c' d' (rep 1), c' e' (rep 2): C4,D4,C4,E4 at 0,480,960,1440.
-        let m = Music::Repeat {
-            repeat_type: RepeatType::Volta,
-            count: 2,
-            body: Box::new(Music::Sequential(vec![note(
-                PitchStep::C,
-                4,
-                Duration::quarter(),
-            )])),
-            alternatives: vec![
-                Music::Sequential(vec![note(PitchStep::D, 4, Duration::quarter())]),
-                Music::Sequential(vec![note(PitchStep::E, 4, Duration::quarter())]),
-            ],
+        // \repeat volta 3 { c'4 } \alternative { { d'4 } { e'4 } }
+        // Extra pass plays ending 1 (LilyPond rule): C-D, C-D, C-E.
+        let bar = |num: u32, step: PitchStep| {
+            let mut m = Measure::new(num);
+            let mut v = Voice::new(1);
+            v.elements.push(note_elem(step, 4, Duration::quarter()));
+            m.voices.push(v);
+            m
         };
-        let arr = to_note_array(&doc(m), 480);
-        assert_eq!(arr.notes.len(), 4);
+        let mut m1 = bar(1, PitchStep::C);
+        m1.left_barline = Some(Barline {
+            style: BarlineType::RepeatForward,
+            location: BarlineLocation::Left,
+            repeat_direction: Some(RepeatDirection::Forward),
+            repeat_times: Some(3),
+            ..Default::default()
+        });
+        let mut m2 = bar(2, PitchStep::D);
+        m2.left_barline = Some(Barline {
+            location: BarlineLocation::Left,
+            ending_number: Some(1),
+            ending_type: Some(EndingType::Start),
+            ..Default::default()
+        });
+        m2.right_barline = Some(Barline {
+            style: BarlineType::RepeatBackward,
+            location: BarlineLocation::Right,
+            repeat_direction: Some(RepeatDirection::Backward),
+            ending_number: Some(1),
+            ending_type: Some(EndingType::Stop),
+            ..Default::default()
+        });
+        let mut m3 = bar(3, PitchStep::E);
+        m3.left_barline = Some(Barline {
+            location: BarlineLocation::Left,
+            ending_number: Some(2),
+            ending_type: Some(EndingType::Start),
+            ..Default::default()
+        });
+        m3.right_barline = Some(Barline {
+            location: BarlineLocation::Right,
+            ending_number: Some(2),
+            ending_type: Some(EndingType::Stop),
+            ..Default::default()
+        });
+        let mut p = Part::new("P1");
+        p.measures = vec![m1, m2, m3];
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+
+        let arr = to_note_array(&s, 480);
         let pitches: Vec<u8> = arr.notes.iter().map(|n| n.pitch).collect();
-        // Sorted by (onset, pitch): (0,60),(480,62),(960,60),(1440,64).
-        assert_eq!(pitches, vec![60, 62, 60, 64]);
+        assert_eq!(pitches, vec![60, 62, 60, 62, 60, 64]);
     }
 
     #[test]
     fn test_roundtrip_onset_duration_pitch_exact() {
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::E, 4, Duration::half()),
-            note(PitchStep::G, 4, Duration::eighth()),
+        let s = voice_score(vec![
+            note_elem(PitchStep::C, 4, Duration::quarter()),
+            note_elem(PitchStep::E, 4, Duration::half()),
+            note_elem(PitchStep::G, 4, Duration::eighth()),
         ]);
-        let arr = to_note_array(&doc(m), 480);
-        let arr2 = to_note_array(&from_note_array(&arr), 480);
-        // Compare onset/duration/pitch (velocity is banded through dynamics).
-        let strip = |a: &NoteArray| -> Vec<(u32, u32, u8)> {
-            a.notes
-                .iter()
-                .map(|n| (n.onset, n.duration, n.pitch))
-                .collect()
-        };
-        assert_eq!(strip(&arr), strip(&arr2));
-    }
-
-    #[test]
-    fn test_roundtrip_default_velocity_exact() {
-        // With default velocity (no dynamics), the full array round-trips.
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::D, 4, Duration::quarter()),
-        ]);
-        let arr = to_note_array(&doc(m), 480);
-        assert!(arr.notes.iter().all(|n| n.velocity == DEFAULT_VELOCITY));
+        let arr = to_note_array(&s, 480);
         let arr2 = to_note_array(&from_note_array(&arr), 480);
         assert_eq!(arr, arr2);
     }
 
-    /// Build a note carrying tie annotations (lift/ABC style).
-    fn tied(step: PitchStep, octave: i32, dur: Duration, anns: Vec<Annotation>) -> Music {
-        Music::Note {
-            pitch: Pitch::new(step, octave),
-            duration: dur,
-            annotations: anns,
-        }
+    #[test]
+    fn test_roundtrip_across_barline_and_polyphony_exact() {
+        let arr = NoteArray {
+            resolution: 480,
+            notes: vec![
+                NoteRow {
+                    onset: 0,
+                    duration: 480,
+                    pitch: 60,
+                    velocity: 75,
+                },
+                NoteRow {
+                    onset: 480,
+                    duration: 480,
+                    pitch: 60,
+                    velocity: 90,
+                },
+                // Crosses 4/4 barline (onset 1440 = beat 4, dur 960 = 2 beats).
+                NoteRow {
+                    onset: 1440,
+                    duration: 960,
+                    pitch: 64,
+                    velocity: 110,
+                },
+                // Overlapping note with odd un-notatable duration.
+                NoteRow {
+                    onset: 1440,
+                    duration: 37,
+                    pitch: 67,
+                    velocity: 60,
+                },
+            ],
+        };
+        let back = to_note_array(&from_note_array(&arr), 480);
+        assert_eq!(arr, back);
+    }
+
+    fn tied(step: PitchStep, octave: i32, dur: Duration, ties: &[StartStop]) -> VoiceElement {
+        let mut n = Note::new(Pitch::new(step, octave), dur);
+        n.ties = ties.iter().map(|&tie_type| TieEvent { tie_type }).collect();
+        VoiceElement::Note(Box::new(n))
     }
 
     #[test]
     fn a_tie_into_a_multi_voice_bar_closes_there() {
-        // e'4~ | << { e'4 } \\ { r4 } >> | e'4: the tie ends in the second
-        // bar; the third e' is a note of its own.
         let q = || Duration::new(Frac::new(1, 4));
-        let music = Music::Sequential(vec![
-            tied(PitchStep::E, 4, q(), vec![Annotation::TieStart]),
-            Music::Simultaneous(vec![
-                Music::Sequential(vec![tied(PitchStep::E, 4, q(), vec![Annotation::TieStop])]),
-                Music::Sequential(vec![Music::Rest {
-                    duration: q(),
-                    is_measure_rest: false,
-                }]),
-            ]),
-            note(PitchStep::E, 4, q()),
-        ]);
-        let arr = to_note_array(&doc(music), 480);
+        let mut m1 = Measure::new(1);
+        let mut v1 = Voice::new(1);
+        v1.elements
+            .push(tied(PitchStep::E, 4, q(), &[StartStop::Start]));
+        m1.voices.push(v1);
+
+        let mut m2 = Measure::new(2);
+        let mut v2a = Voice::new(1);
+        v2a.elements
+            .push(tied(PitchStep::E, 4, q(), &[StartStop::Stop]));
+        let mut v2b = Voice::new(2);
+        v2b.elements.push(VoiceElement::Rest(Rest::new(q())));
+        m2.voices = vec![v2a, v2b];
+
+        let mut m3 = Measure::new(3);
+        let mut v3 = Voice::new(1);
+        v3.elements.push(note_elem(PitchStep::E, 4, q()));
+        m3.voices.push(v3);
+
+        let mut p = Part::new("P1");
+        p.measures = vec![m1, m2, m3];
+        let mut s = Score::new();
+        s.children.push(ScoreChild::Part(p));
+
+        let arr = to_note_array(&s, 480);
         let got: Vec<(u32, u32)> = arr.notes.iter().map(|n| (n.onset, n.duration)).collect();
         assert_eq!(got, vec![(0, 960), (960, 480)]);
     }
 
     #[test]
     fn test_tie_collapses_to_single_note() {
-        // c'2~ c'4 — a half tied to a quarter is ONE sounding note (1440 steps),
-        // not two re-articulations. (lift convention: TieStart then TieStop.)
-        let m = Music::Sequential(vec![
-            tied(
-                PitchStep::C,
-                4,
-                Duration::half(),
-                vec![Annotation::TieStart],
-            ),
-            tied(
-                PitchStep::C,
-                4,
-                Duration::quarter(),
-                vec![Annotation::TieStop],
-            ),
+        let s = voice_score(vec![
+            tied(PitchStep::C, 4, Duration::half(), &[StartStop::Start]),
+            tied(PitchStep::C, 4, Duration::quarter(), &[StartStop::Stop]),
         ]);
-        let arr = to_note_array(&doc(m), 480);
-        assert_eq!(arr.notes.len(), 1, "tied notes must collapse to one row");
+        let arr = to_note_array(&s, 480);
+        assert_eq!(arr.notes.len(), 1);
         assert_eq!(arr.notes[0].onset, 0);
         assert_eq!(arr.notes[0].duration, 960 + 480);
         assert_eq!(arr.notes[0].pitch, 60);
@@ -724,60 +726,39 @@ mod tests {
 
     #[test]
     fn test_tie_chain_of_three_collapses() {
-        // c'4~ c'4~ c'4 — three-segment chain → one note of 1440 steps.
-        // (middle segment carries both TieStop and TieStart, as the lift path emits.)
-        let m = Music::Sequential(vec![
+        let s = voice_score(vec![
+            tied(PitchStep::C, 4, Duration::quarter(), &[StartStop::Start]),
             tied(
                 PitchStep::C,
                 4,
                 Duration::quarter(),
-                vec![Annotation::TieStart],
+                &[StartStop::Stop, StartStop::Start],
             ),
-            tied(
-                PitchStep::C,
-                4,
-                Duration::quarter(),
-                vec![Annotation::TieStop, Annotation::TieStart],
-            ),
-            tied(
-                PitchStep::C,
-                4,
-                Duration::quarter(),
-                vec![Annotation::TieStop],
-            ),
+            tied(PitchStep::C, 4, Duration::quarter(), &[StartStop::Stop]),
         ]);
-        let arr = to_note_array(&doc(m), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 1);
         assert_eq!(arr.notes[0].duration, 1440);
     }
 
     #[test]
     fn test_tie_forward_only_collapses_abc_style() {
-        // ABC attaches only a TieStart to the first note; the continuation has
-        // no TieStop. Forward-looking fusion must still collapse them.
-        let m = Music::Sequential(vec![
-            tied(
-                PitchStep::G,
-                4,
-                Duration::quarter(),
-                vec![Annotation::TieStart],
-            ),
-            note(PitchStep::G, 4, Duration::quarter()),
+        let s = voice_score(vec![
+            tied(PitchStep::G, 4, Duration::quarter(), &[StartStop::Start]),
+            note_elem(PitchStep::G, 4, Duration::quarter()),
         ]);
-        let arr = to_note_array(&doc(m), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 1);
         assert_eq!(arr.notes[0].duration, 960);
     }
 
     #[test]
     fn test_untied_repeated_pitch_stays_separate() {
-        // Regression: two un-tied same-pitch quarters must remain TWO notes
-        // (fusion must not over-collapse repeated pitches).
-        let m = Music::Sequential(vec![
-            note(PitchStep::C, 4, Duration::quarter()),
-            note(PitchStep::C, 4, Duration::quarter()),
+        let s = voice_score(vec![
+            note_elem(PitchStep::C, 4, Duration::quarter()),
+            note_elem(PitchStep::C, 4, Duration::quarter()),
         ]);
-        let arr = to_note_array(&doc(m), 480);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 2);
         assert_eq!(arr.notes[0].onset, 0);
         assert_eq!(arr.notes[1].onset, 480);
@@ -785,27 +766,15 @@ mod tests {
 
     #[test]
     fn test_tie_does_not_cross_simultaneous_voices() {
-        // An open tie in one voice must not fuse a same-pitch note in a parallel
-        // voice. Voice 1: c'4~ c'4 (→ one 960 note). Voice 2: c'2 (independent).
-        let m = Music::Simultaneous(vec![
-            Music::Sequential(vec![
-                tied(
-                    PitchStep::C,
-                    4,
-                    Duration::quarter(),
-                    vec![Annotation::TieStart],
-                ),
-                tied(
-                    PitchStep::C,
-                    4,
-                    Duration::quarter(),
-                    vec![Annotation::TieStop],
-                ),
-            ]),
-            Music::Sequential(vec![note(PitchStep::C, 4, Duration::half())]),
-        ]);
-        let arr = to_note_array(&doc(m), 480);
-        // Voice 1 collapses to one 960 note; voice 2 is one 960 note → 2 total.
+        let mut v1 = Voice::new(1);
+        v1.elements = vec![
+            tied(PitchStep::C, 4, Duration::quarter(), &[StartStop::Start]),
+            tied(PitchStep::C, 4, Duration::quarter(), &[StartStop::Stop]),
+        ];
+        let mut v2 = Voice::new(2);
+        v2.elements = vec![note_elem(PitchStep::C, 4, Duration::half())];
+        let s = single_bar(vec![v1, v2]);
+        let arr = to_note_array(&s, 480);
         assert_eq!(arr.notes.len(), 2);
         assert!(arr.notes.iter().all(|n| n.pitch == 60 && n.duration == 960));
     }

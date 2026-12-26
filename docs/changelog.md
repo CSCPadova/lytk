@@ -7,6 +7,100 @@ engineering notes are in the [development log](devlog.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+One IR (`Score`) from end to end, a cleaner Python API, and a codebase-wide
+audit of the adapters, transforms, CLI, datasets and evaluation metrics.
+
+### Breaking changes
+
+- **Single-layer `Score` IR.** The redundant Layer-1 `MusicDocument` tree
+  (`Music`, `Annotation`, `lift`, `lower`, `ir_to_ly/music_emit.rs`) has been
+  removed. Every reader, writer, transform, ML representation
+  (`to_note_array`, `from_note_array`, `to_piano_roll`, `from_piano_roll`,
+  `to_event_sequence`, `from_event_sequence`, `compute_metrics`), dataset
+  loader (`FolderDataset`, `RecordsDataset`, `load_document`), and evaluation
+  metric (`lytk.metrics`) now operates directly on `Score`.
+  - Migration: drop `.to_music_document()` / `.to_score()`, replace
+    `from_lilypond_music*` with `from_lilypond*`, and replace
+    `to_lilypond_music` with `to_lilypond`.
+
+### Added
+
+- **Python API:**
+  - `os.PathLike[str]` (`pathlib.Path`) accepted by every file reader, file
+    writer, `flatten`, `flatten_string`, and `check_lilypond`.
+  - `Score` is picklable (`pickle.dumps`/`pickle.loads`), and
+    `FolderDataset` / `RecordsDataset` + PyTorch `DataLoader(..., num_workers>0)`
+    pickle cleanly.
+  - `event_vocab_size`, `event_name`, and `pitch_in_scale_rate` exposed from
+    `lytk`.
+  - `pitch="sounding" | "written"` keyword argument on `Score.notes`,
+    `to_note_array`, `to_event_sequence`, `to_piano_roll`, `compute_metrics`,
+    and `pitch_in_scale_rate`.
+  - `base_dir` keyword argument on `check_lilypond`.
+  - Value equality (`==`) across all navigation wrappers (`Part`, `Measure`,
+    `Voice`, `Note`, `Chord`, `Rest`, `Pitch`), `__hash__` on `Pitch`,
+    microtonal `Pitch.alter` (float) + `Pitch.alter_fraction`, and rich
+    properties on `Note` (`grace_slash`, `after_grace`, `is_cue`,
+    `tremolo_marks`, `stem_direction`, `notehead`, `fermata`, `slurs`,
+    `ornaments`, `technicals`, `beams`, `tuplet`) and `Measure`
+    (`measure_repeat`, `clefs`, `harmonies`, `left_barline`, `right_barline`).
+  - `lytk.metrics` added to the generated `docs/python-api.md` reference and
+    given an explicit `__all__`.
+- **CLI:** `--from` on `lytk info` (enabling stdin `lytk info - --from ly`),
+  `-I`/`--include-path` on `lytk check`, and shared format dispatch in
+  `lytk._formats`.
+
+### Fixed
+
+- **LilyPond import/export:**
+  - `\relative` emitter (`relative_octave`) and chord relative-carry bug
+    (`LY→LY` fidelity rose from 35/36 pitch, 29/36 onset+dur to 36/36 pitch,
+    34/36 onset+dur; `LY→LY` clefs 16→18, dynamics 2→3, lyrics 1→2).
+  - Tremolo mark count on whole/half/quarter notes (`e'2:32` → 3 marks, not 4)
+    in both reader and writer; `\maxima` duration emission.
+  - `\afterGrace` wrapping of the preceding main note, grace chords, and
+    `\melismaEnd` across bar boundaries/commands.
+  - `\transpose` diatonic + chromatic spelling and `\key` transposition;
+    chord-wide ties (`<c e>~`), `\fixed` in `walk_body`, unquoted context
+    names, `\new PianoStaff \var`, `\repeat percent` + `\alternative`
+    unfolding, `\parallelMusic` inside repeats, cumulative lyric unfold budget,
+    quoted lyric durations (`"la"4.`), `O(N+S)` lyric shadow lookup,
+    `O(|var|)` variable splice retagging, and per-movement state resets.
+  - `ly_flatten`: streaming file-size cap (`File::take`), recursion depth cap
+    (`MAX_INCLUDE_DEPTH = 64`), root self-include cycle detection, and single
+    reused `LilyPondParser`.
+- **MusicXML, MIDI, ABC, Humdrum & Core IR:**
+  - MusicXML: fast typed in-place text restoration (replacing JSON
+    round-trip), `<part-list>` order & nested `<part-group>` matching by
+    `number`, `xml_entity` UTF-8/`O(n)` fix, `normalize_attribute_quotes`
+    double-quote tracking, `<staff>` and `sound="yes"` `<offset>` on
+    `<direction>`, multiple `<words>` joining, measure-level `<sound tempo>`,
+    typeless dotted `<duration>` fix, `KeyMode::Ionian`, `TimeSymbol::{Note,
+    DottedNote}`, `<repeat times>` on forward/backward barlines, and
+    div-by-zero / octave-clamping guards.
+  - MIDI: drained unclosed EOF notes, `VecDeque` note-on queue, `HashMap`
+    lyric lookup, and clamped opening grace notes (`begin >= 0`).
+  - ABC & Humdrum: full dynamic set in `abc_to_ir`, unbarred single-measure
+    overflow split and unclosed forward-repeat handling in `ir_to_abc`,
+    grace-chord duration, minor key, tempo, double barline, percussion clef,
+    and field-sanitization fixes in `ir_to_humdrum`.
+  - Transforms & representations: `retrograde` updates pickup/partial
+    metadata; cross-measure grace note tracking in `note_array`; `resolution=0`
+    validation and negative event-code safety in Python bindings.
+- **Python datasets, metrics & CLI:**
+  - `lytk.datasets`: `split` rejects zero/negative ratios, TensorFlow adapter
+    uses static shapes (no eager probe), bounded shuffle buffer (`1024`),
+    `"pitch"` in cache-key defaults.
+  - `lytk.metrics`: `NaN`/non-finite filtering and union keys in
+    `aggregate_descriptor_stats`, 1D embedding guard in
+    `frechet_music_distance`, empty-input short-circuit in `lilybert_embed`.
+  - `lytk.cli`: `parse_axis` accepts `Bb4`/`FS3`, `bundle` disambiguates
+    duplicate part names, `diff` compares sounding pitches directly, batch
+    rejects boolean `transpose` and `src == dst` directory overwrites, and
+    multi-tune ABC from stdin works in a single read.
+
 ## [0.6.6] - 2026-12-07
 
 LilyPond sources read as LilyPond reads them: `\parallelMusic`,

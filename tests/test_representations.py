@@ -13,7 +13,7 @@ SRC = r"""\version "2.24.0"
 
 
 def _doc():
-    return lytk.from_lilypond_music_string(SRC)
+    return lytk.from_lilypond_string(SRC)
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +44,43 @@ class TestNoteArray:
         with pytest.raises(ValueError):
             lytk.from_note_array(np.zeros((3, 3), dtype=np.int32), 480)
 
+    def test_zero_resolution_raises(self):
+        import pytest
+
+        with pytest.raises(ValueError, match="resolution"):
+            lytk.to_note_array(_doc(), 0)
+        with pytest.raises(ValueError, match="resolution"):
+            lytk.from_note_array(np.zeros((0, 4), dtype=np.int32), 0)
+        with pytest.raises(ValueError, match="resolution"):
+            lytk.to_piano_roll(_doc(), 0)
+        with pytest.raises(ValueError, match="resolution"):
+            lytk.to_event_sequence(_doc(), 0)
+        with pytest.raises(ValueError, match="resolution"):
+            lytk.compute_metrics(_doc(), 0)
+
+    def test_pitch_written_vs_sounding(self):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Clarinet</part-name></score-part></part-list>'
+            '<part id="P1"><measure number="1"><attributes><divisions>1</divisions>'
+            '<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose></attributes>'
+            '<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>'
+            '</measure></part></score-partwise>'
+        )
+        score = lytk.from_musicxml_string(xml)
+        # Written D4 (62) sounds as C4 (60).
+        assert score.notes(pitch="sounding")[0][2] == 60
+        assert score.notes(pitch="written")[0][2] == 62
+        assert lytk.to_note_array(score, pitch="sounding")[0, 2] == 60
+        assert lytk.to_note_array(score, pitch="written")[0, 2] == 62
+        assert lytk.to_piano_roll(score, 4, pitch="written")[0, 62] > 0
+        assert lytk.to_piano_roll(score, 4, pitch="sounding")[0, 60] > 0
+        ev_w = lytk.to_event_sequence(score, 24, pitch="written")
+        ev_s = lytk.to_event_sequence(score, 24, pitch="sounding")
+        assert not np.array_equal(ev_w, ev_s)
+        assert lytk.compute_metrics(score, pitch="sounding")["pitch_class_histogram"][0] == 1.0
+        assert lytk.compute_metrics(score, pitch="written")["pitch_class_histogram"][2] == 1.0
+
 
 # ---------------------------------------------------------------------------
 # Event sequence
@@ -69,6 +106,19 @@ class TestEventSequence:
         without = lytk.to_event_sequence(_doc(), 24, encode_velocity=False)
         # Dropping velocity events shortens the sequence.
         assert len(without) < len(with_vel)
+
+    def test_vocab_helpers_and_negative_codes(self):
+        assert lytk.event_vocab_size() == 128 + 128 + 100 + 32
+        assert lytk.event_vocab_size(encode_velocity=False) == 128 + 128 + 100
+        assert lytk.event_name(60) == "note-on:60"
+        assert lytk.event_name(128 + 60) == "note-off:60"
+        assert lytk.event_name(256) == "time-shift:1"
+        assert lytk.event_name(356) == "velocity:0"
+        assert lytk.event_name(9999) == "unknown:9999"
+        # Negative / out-of-range codes must not corrupt decoding or panic.
+        raw = np.array([-5, 60, 256, 128 + 60, 999999], dtype=np.int64)
+        back = lytk.from_event_sequence(raw, 24)
+        assert len(lytk.to_note_array(back, 24)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +180,14 @@ class TestMetrics:
         m = lytk.compute_metrics(_doc(), 480)
         hist = m["pitch_class_histogram"]
         assert abs(sum(hist) - 1.0) < 1e-9
+
+    def test_pitch_in_scale_rate(self):
+        assert lytk.pitch_in_scale_rate(_doc(), root=0, mode="major") == 1.0
+        assert lytk.pitch_in_scale_rate(_doc(), root=0, mode="minor") == 2 / 3
+        import pytest
+
+        with pytest.raises(ValueError, match="mode"):
+            lytk.pitch_in_scale_rate(_doc(), root=0, mode="locrian")
 
 
 # ---------------------------------------------------------------------------

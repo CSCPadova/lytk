@@ -39,8 +39,15 @@ use std::path::Path;
 /// Source truth, summed over the pairs: source notes found in the import by
 /// (onset, pitch), by (onset, duration, pitch); time and key signatures found
 /// at their positions; pairs with the source's bar structure.
-const TRUTH_ONSET_PITCH: usize = 7938;
-const TRUTH_FULL: usize = 7464;
+///
+/// One planned 2-note shift in 0.7.0 (7938 → 7936, 7464 → 7462): `to_note_array`
+/// now steps consecutive grace notes sequentially (`at`, `at + d`, …) for all
+/// formats uniformly (previously only ABC stepped them, while Score-lifted grace
+/// notes piled up at `at`). In `chopin_n.ly:329`, the 4-note acciaccatura is
+/// split by MIDI import into 2 pre-beat notes + 2 grace notes at `98880`, so
+/// notes 3–4 (`gisis16`, `cis16`) no longer falsely collide at `98880`.
+const TRUTH_ONSET_PITCH: usize = 7936;
+const TRUTH_FULL: usize = 7462;
 const TRUTH_TIME_SIGS: usize = 18;
 const TRUTH_KEY_SIGS: usize = 7;
 const TRUTH_BARS: usize = 1;
@@ -48,7 +55,7 @@ const TRUTH_BARS: usize = 1;
 /// on (on, pitch), (on, off, pitch), (on, off, pitch, velocity).
 const PARITY_ON: usize = 7998;
 const PARITY_ON_OFF: usize = 7995;
-const PARITY_FULL: usize = 4319;
+const PARITY_FULL: usize = 4333;
 /// Synthetic cases read exactly as written (notes; bar structure).
 const SYNTH_NOTES: usize = 59;
 const SYNTH_BARS: usize = 59;
@@ -61,7 +68,7 @@ const SYNTH_BARS: usize = 59;
 /// were fixed on the way (pickups and incomplete bars: 21e, 46c–g, 02e, 33i,
 /// 43d). 45b now plays its first ending correctly, which the lift's note
 /// signature doesn't (no forward repeat barline; phase L).
-const CORPUS_NOTES: usize = 121;
+const CORPUS_NOTES: usize = 127;
 const CORPUS_BARS: usize = 120;
 /// Notation quality over every import above (the fixture MIDIs and the
 /// synthetic cases): these may only fall … (Epic I phase C: voices are

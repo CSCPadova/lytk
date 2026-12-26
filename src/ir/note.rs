@@ -422,14 +422,22 @@ impl VoiceElement {
         VoiceElement::Rest(r)
     }
 
+    /// Whether this element is a grace note or grace chord.
+    pub fn is_grace(&self) -> bool {
+        match self {
+            VoiceElement::Note(n) => n.is_grace,
+            VoiceElement::Chord(c) => c.notes.iter().any(|n| n.is_grace),
+            VoiceElement::Rest(_) => false,
+        }
+    }
+
     /// Time this element occupies in its measure. Grace notes and grace
     /// chords (their notes carry `is_grace`) take none.
     pub fn metric_duration(&self) -> super::duration::Frac {
+        if self.is_grace() {
+            return super::duration::Frac::from_integer(0);
+        }
         match self {
-            VoiceElement::Note(n) if n.is_grace => super::duration::Frac::from_integer(0),
-            VoiceElement::Chord(c) if c.notes.first().is_some_and(|n| n.is_grace) => {
-                super::duration::Frac::from_integer(0)
-            }
             VoiceElement::Note(n) => n.duration.actual_duration(),
             VoiceElement::Rest(r) => r.duration.actual_duration(),
             VoiceElement::Chord(c) => c.duration.actual_duration(),

@@ -23,7 +23,7 @@ use _core::adapters::abc_to_ir::AbcToIrAdapter;
 use _core::adapters::ir_to_abc::IrToAbcAdapter;
 use _core::adapters::ly_to_ir::LyToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromMusicAdapter, ToIrAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::duration::Frac;
 use _core::ir::score::Score;
 
@@ -202,8 +202,7 @@ fn abc_standard_board() {
     let mut wrong = Vec::new();
     for (name, score) in sources() {
         total += 1;
-        let doc = _core::ir::lift::lift_to_music(&score);
-        let Some(abc) = safe(|| IrToAbcAdapter::new().convert_music(&doc).ok()) else {
+        let Some(abc) = safe(|| IrToAbcAdapter::new().convert(&score).ok()) else {
             write_failed.push(name);
             continue;
         };
@@ -299,14 +298,12 @@ fn abc_standard_board() {
 // The reader against the standard, construct by construct
 // ---------------------------------------------------------------------------
 
-/// What lytk's reader makes of `abc`, as (onset, duration, pitch) steps. It
-/// goes through the Music tree only, so a lowering bug can't mask a reader one.
+/// What lytk's reader makes of `abc`, as (onset, duration, pitch) steps.
 fn reader_sig(abc: &str) -> Vec<(u32, u32, i32)> {
-    use _core::adapters::ToMusicAdapter;
-    let doc = AbcToIrAdapter::new()
-        .convert_str_to_music(abc)
+    let score = AbcToIrAdapter::new()
+        .convert_str(abc)
         .unwrap_or_else(|e| panic!("{e}\n{abc}"));
-    let mut v: Vec<_> = _core::representations::to_note_array(&doc, 480)
+    let mut v: Vec<_> = _core::representations::to_note_array(&score, 480)
         .notes
         .iter()
         .map(|n| (n.onset, n.duration, n.pitch as i32))

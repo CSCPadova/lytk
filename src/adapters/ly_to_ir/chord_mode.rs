@@ -145,17 +145,70 @@ fn parse_duration_text(s: &str) -> Option<Duration> {
     let rest = &s[digits.len()..];
     let dots = rest.chars().take_while(|&c| c == '.').count();
     let mut dur = Duration::from_lilypond_number(val, 0)?;
-    dur.dots = dots as u8;
+    dur.dots = dots.min(crate::ir::duration::MAX_DOTS as usize) as u8;
     // A scale factor `*N` or `*N/M` multiplies the length.
     if let Some(factor) = rest[dots..].strip_prefix('*') {
         let (n, d) = factor.split_once('/').unwrap_or((factor, "1"));
         let (n, d): (i64, i64) = (n.parse().ok()?, d.parse().ok()?);
-        if n <= 0 || d <= 0 {
+        let max = i64::from(super::consume::MAX_MULTIPLIER);
+        if n <= 0 || d <= 0 || n > max || d > max {
             return None;
         }
         dur = Duration::new(dur.actual_duration() * Frac::new(n, d));
     }
     Some(dur)
+}
+
+/// Split chordmode text into tokens, stripping `% ...` / `%{ ... %}` comments
+/// and keeping `"..."` quoted strings (e.g. `c4^"some text"`) intact.
+fn tokenize_chordmode(src: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            if chars.peek() == Some(&'{') {
+                chars.next();
+                while let Some(d) = chars.next() {
+                    if d == '%' && chars.peek() == Some(&'}') {
+                        chars.next();
+                        break;
+                    }
+                }
+            } else {
+                for d in chars.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+            }
+        } else if c == '"' {
+            cur.push(c);
+            while let Some(d) = chars.next() {
+                cur.push(d);
+                if d == '\\' {
+                    if let Some(e) = chars.next() {
+                        cur.push(e);
+                    }
+                } else if d == '"' {
+                    break;
+                }
+            }
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 /// Parse a `\chordmode { ... }` block into a flat stream of harmony entries.
@@ -168,7 +221,7 @@ pub(super) fn parse_chordmode_block(state: &WalkState, block: Node) -> Vec<Harmo
     let mut entries = Vec::new();
     let mut last_dur = Duration::quarter();
 
-    for raw in inner.split_whitespace() {
+    for raw in tokenize_chordmode(inner) {
         let tok = raw.trim();
         if tok.is_empty() || tok == "|" {
             continue;
@@ -227,14 +280,22 @@ fn no_chord() -> Harmony {
 
 /// Place a flat stream of harmony entries one after another from `start`.
 pub(super) fn place_harmonies(tl: &mut Timeline, start: Frac, entries: &[HarmonyEntry]) {
+    use num::CheckedAdd;
+    let max_pos = Frac::from_integer(super::state::MAX_WHOLE_NOTES);
     let mut at = start;
     for entry in entries {
         match entry {
             HarmonyEntry::Chord(h, dur) => {
                 tl.add(at, Event::Harmony(h.clone()));
-                at += dur.actual_duration();
+                match at.checked_add(&dur.actual_duration()) {
+                    Some(next) if next <= max_pos => at = next,
+                    _ => break,
+                }
             }
-            HarmonyEntry::Skip(dur) => at += dur.actual_duration(),
+            HarmonyEntry::Skip(dur) => match at.checked_add(&dur.actual_duration()) {
+                Some(next) if next <= max_pos => at = next,
+                _ => break,
+            },
         }
     }
 }

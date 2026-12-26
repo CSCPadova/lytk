@@ -47,6 +47,24 @@ pub enum BarlineType {
     None,
 }
 
+impl BarlineType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Double => "double",
+            Self::Final => "final",
+            Self::RepeatForward => "repeat-forward",
+            Self::RepeatBackward => "repeat-backward",
+            Self::RepeatBoth => "repeat-both",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+            Self::Tick => "tick",
+            Self::Short => "short",
+            Self::None => "none",
+        }
+    }
+}
+
 named_enum! {
     /// Which side of the bar a barline stands on (MusicXML's `location`).
     #[derive(Default)]
@@ -116,6 +134,15 @@ named_enum! {
 pub enum RepeatDirection {
     Forward,
     Backward,
+}
+
+impl RepeatDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Backward => "backward",
+        }
+    }
 }
 
 /// A barline.

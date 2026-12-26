@@ -17,7 +17,7 @@ use _core::adapters::ir_to_mxml::IrToMxmlAdapter;
 use _core::adapters::ly_to_ir::{check, LyToIrAdapter};
 use _core::adapters::midi_to_ir::MidiToIrAdapter;
 use _core::adapters::mxml_to_ir::MxmlToIrAdapter;
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter, ToMusicAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::language::PitchLanguage;
 use _core::representations;
 use _core::transforms;
@@ -177,7 +177,6 @@ proptest! {
         let reader = LyToIrAdapter::new();
         let _ = reader.convert_str(&src);
         let _ = reader.convert_str_multi(&src);
-        let _ = reader.convert_str_to_music(&src);
         let _ = LyToIrAdapter::new()
             .with_language(PitchLanguage::English)
             .convert_str(&src);
@@ -199,17 +198,14 @@ proptest! {
         if score.parts().iter().map(|p| p.measures.len()).sum::<usize>() > 5_000 {
             return Ok(());
         }
-        let doc = _core::ir::lift::lift_to_music(&score);
         let _ = IrToLyAdapter::new().convert(&score);
-        let _ = IrToLyAdapter::new().convert_music(&doc);
         let _ = IrToMxmlAdapter::new().convert(&score);
         let _ = IrToMidiAdapter::new().convert_bytes(&score);
-        let _ = IrToAbcAdapter::new().convert_music(&doc);
+        let _ = IrToAbcAdapter::new().convert(&score);
         let _ = IrToHumdrumAdapter::new().convert(&score);
         let _ = transforms::transpose::transpose(&score, 7);
         let _ = transforms::retrograde::retrograde(&score);
-        let _ = _core::ir::lower::lower_to_score(&doc);
-        let arr = representations::to_note_array(&doc, 4);
+        let arr = representations::to_note_array(&score, 4);
         if arr.length() <= 100_000 {
             let _ = representations::to_piano_roll(&arr, true);
         }
@@ -275,7 +271,6 @@ const LY_PANICKED: &[&str] = &[
 fn read_everywhere(src: &str) -> _core::ir::score::Score {
     let reader = LyToIrAdapter::new();
     let _ = reader.convert_str_multi(src).expect("reads");
-    let _ = reader.convert_str_to_music(src).expect("reads");
     reader.convert_str(src).expect("reads")
 }
 
@@ -410,10 +405,7 @@ fn staff_groups_beyond_u8_are_refused_and_wide_scores_lower() {
     assert!(refused(&group(256)));
     assert!(!refused(&group(255)));
     let wide = format!("<< {}>>", r"\new Staff { c'4 } ".repeat(256));
-    let doc = LyToIrAdapter::new()
-        .convert_str_to_music(&wide)
-        .expect("reads");
-    let _ = _core::ir::lower::lower_to_score(&doc);
+    let _ = LyToIrAdapter::new().convert_str(&wide).expect("reads");
 }
 
 #[test]
@@ -474,9 +466,7 @@ fn oversized_tremolos_are_written_capped() {
             }
         }
     }
-    let doc = _core::ir::lift::lift_to_music(&score);
     IrToLyAdapter::new().convert(&score).expect("writes");
-    IrToLyAdapter::new().convert_music(&doc).expect("writes");
     let _ = IrToMxmlAdapter::new().convert(&score);
     // …and as a two-note tremolo.
     for part in score.parts_mut() {
@@ -523,16 +513,29 @@ fn music_longer_than_the_bound_is_refused_by_every_reader() {
 #[test]
 fn the_abc_writer_refuses_hand_made_music_of_millions_of_bars() {
     use _core::ir::duration::{Duration, Frac};
-    use _core::ir::music::{Music, MusicDocument};
+    use _core::ir::measure::Measure;
+    use _core::ir::note::{Note, VoiceElement};
+    use _core::ir::part::Part;
     use _core::ir::pitch::{Pitch, PitchStep};
-    let note = Music::Note {
-        pitch: Pitch::new(PitchStep::C, 4),
-        duration: Duration::new(Frac::from_integer(1 << 30)),
-        annotations: Vec::new(),
+    use _core::ir::score::{Score, ScoreChild};
+    use _core::ir::voice::Voice;
+    let note = VoiceElement::Note(Box::new(Note::new(
+        Pitch::new(PitchStep::C, 4),
+        Duration::new(Frac::from_integer(1 << 30)),
+    )));
+    let mut part = Part::new("P1");
+    let mut m = Measure::new(1);
+    m.voices.push(Voice {
+        number: 1,
+        elements: vec![note],
+    });
+    part.measures.push(m);
+    let score = Score {
+        children: vec![ScoreChild::Part(part)],
+        ..Default::default()
     };
-    let doc = MusicDocument::new(Music::Sequential(vec![note]));
     let start = std::time::Instant::now();
-    assert!(IrToAbcAdapter::new().convert_music(&doc).is_err());
+    assert!(IrToAbcAdapter::new().convert(&score).is_err());
     assert!(start.elapsed().as_secs() < 30, "took {:?}", start.elapsed());
 }
 
@@ -559,14 +562,12 @@ fn repeated_constructs_scale_linearly() {
             "{{ {} }}",
             r"\time 3/8 c'8 d' e' \time 2/4 c'4 d' ".repeat(n)
         );
-        let score = LyToIrAdapter::new().convert_str(&src).unwrap();
-        let _ = _core::ir::lower::lower_to_score(&_core::ir::lift::lift_to_music(&score));
+        let _ = LyToIrAdapter::new().convert_str(&src).unwrap();
     };
     let tuplets = |n: usize| {
         let src = format!("{{ {} }}", r"\tuplet 3/2 { c'8 d' e' } ".repeat(n));
         let score = LyToIrAdapter::new().convert_str(&src).unwrap();
-        let doc = _core::ir::lift::lift_to_music(&score);
-        IrToAbcAdapter::new().convert_music(&doc).unwrap();
+        IrToAbcAdapter::new().convert(&score).unwrap();
     };
     let graces = |n: usize| {
         let grace = "<note><grace/><pitch><step>C</step><octave>4</octave></pitch><type>eighth</type></note>";
@@ -579,8 +580,7 @@ fn repeated_constructs_scale_linearly() {
             grace.repeat(n)
         );
         let score = MxmlToIrAdapter::new().convert_str(&xml).unwrap();
-        let doc = _core::ir::lift::lift_to_music(&score);
-        IrToLyAdapter::new().convert_music(&doc).unwrap();
+        IrToLyAdapter::new().convert(&score).unwrap();
     };
     let diagnostics = |n: usize| {
         let src = format!("{{ {} }}", r"c'3 \foo ".repeat(n));

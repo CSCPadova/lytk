@@ -1,7 +1,7 @@
 //! ML representations of symbolic music (Epic D), modeled on `muspy`.
 //!
-//! These convert between the Layer-1 [`MusicDocument`](crate::ir::music::MusicDocument)
-//! Music tree and dense/array encodings suitable for machine learning:
+//! These convert between an IR [`Score`](crate::ir::Score) and dense/array
+//! encodings suitable for machine learning:
 //!
 //! - [`note_array`] — the note-based representation: a flat list of
 //!   `(onset, duration, pitch, velocity)` rows in fixed time-step units.
@@ -9,10 +9,9 @@
 //!   note-on/note-off/time-shift/velocity event codes (Performance-RNN style).
 //! - [`piano_roll`] — the piano-roll representation: a dense `T × 128` matrix.
 //!
-//! Representations go through the **Music tree**, not the measure-based Score:
-//! it is format-agnostic and reuses the exact [`Frac`](crate::ir::duration::Frac)
-//! durations, so timing is exact up to the chosen resolution. The event and
-//! piano-roll representations build on the note-array as their timed form.
+//! Timing uses exact [`Frac`](crate::ir::duration::Frac) values up to the
+//! chosen resolution. The event and piano-roll representations build on the
+//! note-array as their timed form.
 
 pub mod event_sequence;
 pub mod metrics;

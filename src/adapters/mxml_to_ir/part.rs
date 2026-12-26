@@ -45,7 +45,7 @@ pub(super) fn convert_part(mxml_part: &mxml::Part, info: &PartInfo) -> Result<Pa
             divisions = new_divisions;
             if let Some(ref attrs) = measure.attributes {
                 if let Some(s) = attrs.staves {
-                    part.staves = s;
+                    part.staves = part.staves.max(s);
                 }
             }
             part.measures.push(measure);
@@ -310,9 +310,27 @@ fn convert_measure(
                 }
             }
             mxml::MeasureElement::Direction(dir) => {
-                if let Some(mut ir_dir) = convert_direction(dir) {
-                    ir_dir.offset = cursor;
+                if let Some(mut ir_dir) = convert_direction(dir, divisions) {
+                    ir_dir.offset = (cursor + ir_dir.offset).max(Frac::from_integer(0));
                     measure.directions.push(ir_dir);
+                }
+            }
+            mxml::MeasureElement::Sound(sound) => {
+                if let Some(ref tempo_val) = sound.attributes.tempo {
+                    let bpm = tempo_val.0;
+                    if bpm.is_finite() && bpm > 0.0 {
+                        measure.directions.push(Direction {
+                            offset: cursor,
+                            tempo: Some(crate::ir::direction::TempoDirection {
+                                text: None,
+                                beat_unit: Some(crate::ir::duration::NoteType::Quarter),
+                                per_minute: Some(bpm),
+                                dots: 0,
+                                placement: crate::ir::articulation::Placement::Unspecified,
+                            }),
+                            ..Default::default()
+                        });
+                    }
                 }
             }
             mxml::MeasureElement::Harmony(harm) => {
@@ -593,12 +611,17 @@ fn convert_attributes(
             .map(|n| n.0)
             .unwrap_or(1);
         let sign = convert_clef_sign(&clef_elem.content.sign.content);
+        let default_line = match sign {
+            ClefSign::G => 2,
+            ClefSign::F => 4,
+            ClefSign::C | ClefSign::Percussion | ClefSign::Tab => 3,
+        };
         let line = clef_elem
             .content
             .line
             .as_ref()
             .map(|l| l.content.0 as u8)
-            .unwrap_or(2);
+            .unwrap_or(default_line);
         let octave_change = clef_elem
             .content
             .clef_octave_change

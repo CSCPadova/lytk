@@ -9,12 +9,8 @@
 
 use crate::ir::interval::Interval;
 use crate::ir::measure::KeySignature;
-use crate::ir::music::{Music, MusicDocument};
-use crate::ir::note::VoiceElement;
-use crate::ir::pitch::{major_tonic, respell, Alter, Pitch};
+use crate::ir::pitch::{respell, Alter, Pitch};
 use crate::ir::score::Score;
-
-use super::{MusicTransform, Transform};
 
 /// How to transpose: a fixed chromatic distance, or a spelling-correct interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +33,7 @@ impl TransposeMode {
     /// position, used to respell chromatic results (C major +3 must yield
     /// e-flat under the E-flat signature, not d-sharp). Microtonal pitches
     /// are exempt from respelling (it would round them to semitones).
-    fn apply_pitch(self, p: Pitch, fifths: i32) -> Pitch {
+    fn apply_pitch(self, p: Pitch, fifths: i32, wrapped: bool) -> Pitch {
         match self {
             TransposeMode::Chromatic(n) => {
                 let t = p.transposed(n);
@@ -47,186 +43,101 @@ impl TransposeMode {
                     t
                 }
             }
-            TransposeMode::Diatonic(iv) => p.transpose_diatonic(iv.diatonic, iv.chromatic),
-        }
-    }
-
-    /// Transpose a key signature. Diatonic mode moves it by the interval's
-    /// line-of-fifths delta (so d5 lands on G-flat, A4 on F-sharp); chromatic
-    /// mode uses the fixed nearest-key table.
-    fn apply_key(self, key: KeySignature) -> KeySignature {
-        match self {
-            TransposeMode::Chromatic(n) => transpose_key(key, n),
             TransposeMode::Diatonic(iv) => {
-                // An interval of d diatonic steps and s semitones sits at
-                // 7s − 12d on the line of fifths (M2 → +2, m3 → −3, P5 → +1).
-                let delta = 7 * iv.chromatic - 12 * iv.diatonic;
-                let mut fifths = key.fifths as i32 + delta;
-                // Normalize into a real signature; ±12 fifths is an
-                // enharmonic respelling (C-sharp major ↔ D-flat major).
-                while fifths > 7 {
-                    fifths -= 12;
-                }
-                while fifths < -7 {
-                    fifths += 12;
-                }
-                KeySignature {
-                    fifths: fifths as i8,
-                    mode: key.mode,
+                let t = p.transpose_diatonic(iv.diatonic, iv.chromatic);
+                if wrapped && t.alter.is_integer() {
+                    respell(t, fifths)
+                } else {
+                    t
                 }
             }
         }
     }
 
-    /// Target-key fifths when the source has no (or an implicit C major) key
-    /// signature — the reference for chromatic respelling.
+    /// Transpose a key signature, returning `(new_key, enharmonically_wrapped)`.
+    fn apply_key(self, key: KeySignature) -> (KeySignature, bool) {
+        match self {
+            TransposeMode::Chromatic(n) => (transpose_key(key, n), false),
+            TransposeMode::Diatonic(iv) => {
+                let delta = 7 * iv.chromatic - 12 * iv.diatonic;
+                let mut fifths = key.fifths as i32 + delta;
+                let mut wrapped = false;
+                while fifths > 7 {
+                    fifths -= 12;
+                    wrapped = true;
+                }
+                while fifths < -7 {
+                    fifths += 12;
+                    wrapped = true;
+                }
+                (
+                    KeySignature {
+                        fifths: fifths as i8,
+                        mode: key.mode,
+                    },
+                    wrapped,
+                )
+            }
+        }
+    }
+
     fn default_target_fifths(self) -> i32 {
         self.apply_key(KeySignature {
             fifths: 0,
             mode: crate::ir::measure::KeyMode::Major,
         })
+        .0
         .fifths as i32
     }
 }
 
-/// Transpose all pitches, chromatically or by a diatonic interval.
-///
-/// Key signatures are adjusted on the circle of fifths. Mode is preserved.
-pub struct Transpose {
-    mode: TransposeMode,
-}
-
-impl Transpose {
-    /// Chromatic transposition by a fixed number of semitones.
-    pub fn new(semitones: i32) -> Self {
-        Self {
-            mode: TransposeMode::Chromatic(semitones),
-        }
+fn apply_transpose(score: &Score, mode: TransposeMode) -> Score {
+    if mode.is_identity() {
+        return score.clone();
     }
 
-    /// Spelling-correct transposition by a diatonic interval.
-    pub fn by_interval(interval: Interval) -> Self {
-        Self {
-            mode: TransposeMode::Diatonic(interval),
-        }
-    }
-}
+    let mut result = score.clone();
 
-impl Transform for Transpose {
-    fn apply(&self, score: &Score) -> Score {
-        if self.mode.is_identity() {
-            return score.clone();
-        }
-
-        let mut result = score.clone();
-
-        for part in result.parts_mut() {
-            // Track the *transposed* key so chromatic results respell to it.
-            let mut cur_fifths = self.mode.default_target_fifths();
-            for measure in &mut part.measures {
-                // Transpose key signature
-                if let Some(attrs) = &mut measure.attributes {
-                    if let Some(key) = &mut attrs.key {
-                        *key = self.mode.apply_key(*key);
-                        cur_fifths = key.fifths as i32;
-                    }
+    for part in result.parts_mut() {
+        let mut cur_fifths = mode.default_target_fifths();
+        let mut wrapped = false;
+        for measure in &mut part.measures {
+            if let Some(attrs) = &mut measure.attributes {
+                if let Some(key) = &mut attrs.key {
+                    let (new_key, did_wrap) = mode.apply_key(*key);
+                    *key = new_key;
+                    cur_fifths = key.fifths as i32;
+                    wrapped = did_wrap;
                 }
+            }
 
-                // Transpose chord symbols alongside the notes they harmonize.
-                for harmony in &mut measure.harmonies {
-                    transpose_harmony(harmony, self.mode, cur_fifths);
-                }
+            for harmony in &mut measure.harmonies {
+                transpose_harmony(harmony, mode, cur_fifths, wrapped);
+            }
 
-                // Transpose notes in all voices
-                for voice in &mut measure.voices {
-                    for elem in &mut voice.elements {
-                        match elem {
-                            VoiceElement::Note(n) => {
-                                n.pitch = self.mode.apply_pitch(n.pitch, cur_fifths);
-                            }
-                            VoiceElement::Chord(c) => {
-                                for n in &mut c.notes {
-                                    n.pitch = self.mode.apply_pitch(n.pitch, cur_fifths);
-                                }
-                            }
-                            VoiceElement::Rest(_) => {}
-                        }
+            for voice in &mut measure.voices {
+                for elem in &mut voice.elements {
+                    for n in elem.notes_mut() {
+                        n.pitch = mode.apply_pitch(n.pitch, cur_fifths, wrapped);
                     }
                 }
             }
         }
-
-        result
     }
-}
 
-impl MusicTransform for Transpose {
-    fn apply_music(&self, doc: &MusicDocument) -> MusicDocument {
-        if self.mode.is_identity() {
-            return doc.clone();
-        }
-        let mut result = doc.clone();
-        let mut fifths = self.mode.default_target_fifths();
-        transpose_music_node(&mut result.music, self.mode, &mut fifths);
-        result
-    }
-}
-
-/// Recursively transpose all pitches, key signatures, and chord symbols in a
-/// Music tree. `fifths` tracks the current *transposed* key for respelling;
-/// a key change inside one branch of a Simultaneous stays local to it.
-fn transpose_music_node(music: &mut Music, mode: TransposeMode, fifths: &mut i32) {
-    match music {
-        Music::Note { pitch, .. } => {
-            *pitch = mode.apply_pitch(*pitch, *fifths);
-        }
-        Music::Chord { pitches, .. } => {
-            for (pitch, _) in pitches.iter_mut() {
-                *pitch = mode.apply_pitch(*pitch, *fifths);
-            }
-        }
-        Music::KeySignature(key) => {
-            *key = mode.apply_key(*key);
-            *fifths = key.fifths as i32;
-        }
-        Music::Harmony(h) => {
-            transpose_harmony(h, mode, *fifths);
-        }
-        Music::Sequential(children) => {
-            for child in children {
-                transpose_music_node(child, mode, fifths);
-            }
-        }
-        Music::Simultaneous(children) => {
-            for child in children {
-                let mut branch_fifths = *fifths;
-                transpose_music_node(child, mode, &mut branch_fifths);
-            }
-        }
-        Music::Context { content, .. }
-        | Music::Grace { content, .. }
-        | Music::Tuplet { content, .. }
-        | Music::Variable { content, .. } => {
-            transpose_music_node(content, mode, fifths);
-        }
-        Music::Repeat {
-            body, alternatives, ..
-        } => {
-            transpose_music_node(body, mode, fifths);
-            for alt in alternatives {
-                let mut alt_fifths = *fifths;
-                transpose_music_node(alt, mode, &mut alt_fifths);
-            }
-        }
-        _ => {}
-    }
+    result
 }
 
 /// Transpose a chord symbol's root and bass by the same rule as the notes.
-fn transpose_harmony(h: &mut crate::ir::harmony::Harmony, mode: TransposeMode, fifths: i32) {
-    transpose_chord_pitch(&mut h.root, mode, fifths);
+fn transpose_harmony(
+    h: &mut crate::ir::harmony::Harmony,
+    mode: TransposeMode,
+    fifths: i32,
+    wrapped: bool,
+) {
+    transpose_chord_pitch(&mut h.root, mode, fifths, wrapped);
     if let Some(bass) = &mut h.bass {
-        transpose_chord_pitch(bass, mode, fifths);
+        transpose_chord_pitch(bass, mode, fifths, wrapped);
     }
 }
 
@@ -234,62 +145,45 @@ fn transpose_chord_pitch(
     cp: &mut crate::ir::harmony::ChordPitch,
     mode: TransposeMode,
     fifths: i32,
+    wrapped: bool,
 ) {
     if cp.alter.fract() != 0.0 {
         return; // microtonal chord root — leave untouched
     }
     let p = Pitch::with_alter(cp.step, Alter::from_integer(cp.alter as i32), 4);
-    let t = mode.apply_pitch(p, fifths);
+    let t = mode.apply_pitch(p, fifths, wrapped);
     cp.step = t.step;
     cp.alter = *t.alter.numer() as f64 / *t.alter.denom() as f64;
 }
 
 /// Functional API: chromatic transposition by `semitones`.
 pub fn transpose(score: &Score, semitones: i32) -> Score {
-    Transpose::new(semitones).apply(score)
-}
-
-/// Functional API: chromatic transposition of a Music tree by `semitones`.
-pub fn transpose_music(doc: &MusicDocument, semitones: i32) -> MusicDocument {
-    Transpose::new(semitones).apply_music(doc)
+    apply_transpose(score, TransposeMode::Chromatic(semitones))
 }
 
 /// Functional API: spelling-correct transposition by a diatonic interval.
 pub fn transpose_interval(score: &Score, interval: Interval) -> Score {
-    Transpose::by_interval(interval).apply(score)
-}
-
-/// Functional API: spelling-correct transposition of a Music tree by an interval.
-pub fn transpose_interval_music(doc: &MusicDocument, interval: Interval) -> MusicDocument {
-    Transpose::by_interval(interval).apply_music(doc)
+    apply_transpose(score, TransposeMode::Diatonic(interval))
 }
 
 /// Transpose a score so its tonic becomes `target_tonic`, choosing the nearest
 /// direction (≤ a tritone). The interval is computed from the score's first key
-/// signature (default C major); key signatures shift with it, and any internal
-/// key changes move by the same interval. Mode is preserved (a minor piece stays
-/// minor at the new tonic).
+/// signature (respecting its mode — e.g. A minor's tonic is A, not C); key
+/// signatures shift with it, and any internal key changes move by the same
+/// interval. Mode is preserved.
 pub fn transpose_to_key(score: &Score, target_tonic: Pitch) -> Score {
-    let iv = to_key_interval(first_key_fifths(score).unwrap_or(0), target_tonic);
+    let source = first_key(score).unwrap_or_default();
+    let iv = to_key_interval(source, target_tonic);
     transpose_interval(score, iv)
 }
 
-/// Like [`transpose_to_key`] for a Layer-1 Music tree.
-pub fn transpose_to_key_music(doc: &MusicDocument, target_tonic: Pitch) -> MusicDocument {
-    let iv = to_key_interval(
-        first_key_fifths_music(&doc.music).unwrap_or(0),
-        target_tonic,
-    );
-    transpose_interval_music(doc, iv)
-}
-
-/// The nearest-direction (at most a tritone) interval from `source_fifths`'
-/// major tonic to `target_tonic`.
-fn to_key_interval(source_fifths: i32, target_tonic: Pitch) -> Interval {
-    let from = major_tonic(source_fifths);
+/// The nearest-direction (at most a tritone) interval from `source`'s tonic
+/// (mode-aware) to `target_tonic`.
+fn to_key_interval(source: KeySignature, target_tonic: Pitch) -> Interval {
+    let (step, alter) = source.tonic();
+    let from = Pitch::with_alter(step, Alter::from_integer(alter), 4);
     let to = Pitch::with_alter(target_tonic.step, target_tonic.alter, 4);
     let mut iv = Interval::between(&from, &to);
-    // Pick the nearest octave so we never transpose more than a tritone.
     while iv.chromatic > 6 {
         iv = Interval::new(iv.diatonic - 7, iv.chromatic - 12);
     }
@@ -299,31 +193,12 @@ fn to_key_interval(source_fifths: i32, target_tonic: Pitch) -> Interval {
     iv
 }
 
-/// First key signature in a Music tree, if any (document order).
-fn first_key_fifths_music(music: &Music) -> Option<i32> {
-    match music {
-        Music::KeySignature(k) => Some(k.fifths as i32),
-        Music::Sequential(children) | Music::Simultaneous(children) => {
-            children.iter().find_map(first_key_fifths_music)
-        }
-        Music::Context { content, .. }
-        | Music::Grace { content, .. }
-        | Music::Tuplet { content, .. }
-        | Music::Variable { content, .. } => first_key_fifths_music(content),
-        Music::Repeat { body, .. } => first_key_fifths_music(body),
-        _ => None,
-    }
-}
-
-/// The `fifths` of the first key signature found in the score, if any.
-fn first_key_fifths(score: &Score) -> Option<i32> {
+/// The first key signature found in the score, if any.
+fn first_key(score: &Score) -> Option<KeySignature> {
     score.parts().iter().find_map(|part| {
-        part.measures.iter().find_map(|m| {
-            m.attributes
-                .as_ref()
-                .and_then(|a| a.key.as_ref())
-                .map(|k| k.fifths as i32)
-        })
+        part.measures
+            .iter()
+            .find_map(|m| m.attributes.as_ref().and_then(|a| a.key))
     })
 }
 
@@ -519,38 +394,64 @@ mod tests {
     }
 
     #[test]
-    fn transpose_music_basic() {
-        use crate::ir::music::{Music, MusicDocument};
+    fn transpose_to_key_minor_uses_minor_tonic() {
+        // A minor (fifths = 0, mode = Minor) transposed to D → D minor (fifths = -1).
+        let mut score = make_test_score();
+        score.parts_mut()[0].measures[0]
+            .attributes
+            .as_mut()
+            .unwrap()
+            .key = Some(KeySignature {
+            fifths: 0,
+            mode: KeyMode::Minor,
+        });
+        let result = transpose_to_key(&score, Pitch::new(PitchStep::D, 4));
+        let key = result.parts()[0].measures[0]
+            .attributes
+            .as_ref()
+            .unwrap()
+            .key
+            .unwrap();
+        assert_eq!(key.fifths, -1, "A minor → D minor has 1 flat");
+        assert_eq!(key.mode, KeyMode::Minor);
+    }
 
-        let doc = MusicDocument::new(Music::Sequential(vec![
-            Music::Note {
-                pitch: Pitch::new(PitchStep::C, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-            Music::Note {
-                pitch: Pitch::new(PitchStep::E, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-        ]));
-        let result = super::transpose_music(&doc, 2);
-        match &result.music {
-            Music::Sequential(children) => {
-                match &children[0] {
-                    Music::Note { pitch, .. } => assert_eq!(pitch.step, PitchStep::D),
-                    _ => panic!("expected Note"),
-                }
-                match &children[1] {
-                    Music::Note { pitch, .. } => {
-                        // E + 2 semitones = F#
-                        assert_eq!(pitch.step, PitchStep::F);
-                    }
-                    _ => panic!("expected Note"),
-                }
-            }
-            _ => panic!("expected Sequential"),
-        }
+    #[test]
+    fn transpose_diatonic_wrap_respells_notes_to_wrapped_key() {
+        // F# major (6 sharps) + M2 wraps to Ab major (-4 flats): notes respell to flats.
+        let mut score = make_test_score();
+        score.parts_mut()[0].measures[0]
+            .attributes
+            .as_mut()
+            .unwrap()
+            .key = Some(KeySignature {
+            fifths: 6,
+            mode: KeyMode::Major,
+        });
+        score.parts_mut()[0].measures[0].voices[0].elements =
+            vec![VoiceElement::Note(Box::new(Note::new(
+                Pitch::with_alter(PitchStep::F, Alter::from_integer(1), 4),
+                Duration::quarter(),
+            )))];
+        let result = transpose_interval(&score, Interval::from_name("M2").unwrap());
+        let m = &result.parts()[0].measures[0];
+        assert_eq!(m.attributes.as_ref().unwrap().key.unwrap().fifths, -4);
+        let p = m.voices[0].elements[0].notes()[0].pitch;
+        assert_eq!((p.step, p.alter.to_integer()), (PitchStep::A, -1));
+    }
+
+    #[test]
+    fn transpose_chromatic_preserves_microtones() {
+        let mut score = make_test_score();
+        score.parts_mut()[0].measures[0].voices[0].elements =
+            vec![VoiceElement::Note(Box::new(Note::new(
+                Pitch::with_alter(PitchStep::C, Alter::new(1, 2), 4),
+                Duration::quarter(),
+            )))];
+        let result = transpose(&score, 2);
+        let p = result.parts()[0].measures[0].voices[0].elements[0].notes()[0].pitch;
+        assert_eq!(p.step, PitchStep::D);
+        assert_eq!(p.alter, Alter::new(1, 2));
     }
 
     #[test]
@@ -599,28 +500,6 @@ mod tests {
             _ => panic!("expected note"),
         };
         assert_eq!(first.step, PitchStep::D); // C → D, up a major second (nearest)
-    }
-
-    #[test]
-    fn transpose_music_roundtrip() {
-        use crate::ir::music::{Music, MusicDocument};
-
-        let doc = MusicDocument::new(Music::Sequential(vec![Music::Note {
-            pitch: Pitch::new(PitchStep::C, 4),
-            duration: Duration::quarter(),
-            annotations: vec![],
-        }]));
-        let up = super::transpose_music(&doc, 5);
-        let restored = super::transpose_music(&up, -5);
-        match (&doc.music, &restored.music) {
-            (Music::Sequential(orig), Music::Sequential(rest)) => match (&orig[0], &rest[0]) {
-                (Music::Note { pitch: p1, .. }, Music::Note { pitch: p2, .. }) => {
-                    assert_eq!(p1.midi_number(), p2.midi_number());
-                }
-                _ => panic!("expected Notes"),
-            },
-            _ => panic!("expected Sequential"),
-        }
     }
 }
 
@@ -763,41 +642,5 @@ mod spelling_tests {
         assert_eq!((h.root.step.name(), h.root.alter), ("D", 0.0));
         let bass = h.bass.as_ref().unwrap();
         assert_eq!((bass.step.name(), bass.alter), ("F", 1.0));
-    }
-
-    #[test]
-    fn music_layer_agrees_with_score_layer() {
-        use crate::ir::music::{Music, MusicDocument};
-        let doc = MusicDocument::new(Music::Sequential(vec![
-            Music::KeySignature(KeySignature {
-                fifths: 0,
-                mode: KeyMode::Major,
-            }),
-            Music::Note {
-                pitch: Pitch::new(PitchStep::E, 4),
-                duration: Duration::quarter(),
-                annotations: vec![],
-            },
-        ]));
-        let result = transpose_music(&doc, 3);
-        match &result.music {
-            Music::Sequential(children) => {
-                match &children[0] {
-                    Music::KeySignature(k) => assert_eq!(k.fifths, -3),
-                    other => panic!("expected key signature, got {other:?}"),
-                }
-                match &children[1] {
-                    Music::Note { pitch, .. } => {
-                        assert_eq!(
-                            (pitch.step, pitch.alter.to_integer()),
-                            (PitchStep::G, 0),
-                            "E + 3 in E-flat major is G"
-                        );
-                    }
-                    other => panic!("expected note, got {other:?}"),
-                }
-            }
-            other => panic!("expected Sequential, got {other:?}"),
-        }
     }
 }

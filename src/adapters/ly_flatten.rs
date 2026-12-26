@@ -37,12 +37,15 @@
 //! % === END INCLUDE: path/to/file.ly ===
 //! ```
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 /// Most `\include` expansions one flatten performs; real projects use tens.
 pub const MAX_INCLUDES: usize = 10_000;
+/// Most nested `\include` levels allowed.
+pub const MAX_INCLUDE_DEPTH: usize = 64;
 /// Most bytes of source one flatten emits.
 pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
 
@@ -107,9 +110,11 @@ pub enum FlattenError {
 ///
 /// Repeated `\version` lines are merged, keeping the last one, silently.
 pub fn flatten(path: &Path, opts: FlattenOpts) -> Result<String, FlattenError> {
-    let src = read_file(path)?;
+    let src = read_file_capped(path, MAX_OUTPUT_BYTES)?;
     let base_dir = path.parent().unwrap_or(Path::new("."));
-    flatten_str(&src, Some(base_dir), opts)
+    let root_canonical = canonicalize(path).ok();
+    let (expanded, _) = flatten_mapped_with_root(&src, Some(base_dir), root_canonical, &opts)?;
+    normalize(expanded)
 }
 
 /// Flatten LilyPond source text `src`, resolving relative `\include` paths
@@ -149,9 +154,27 @@ pub(crate) fn flatten_mapped(
     base_dir: Option<&Path>,
     opts: &FlattenOpts,
 ) -> Result<(String, SourceMap), FlattenError> {
+    flatten_mapped_with_root(src, base_dir, None, opts)
+}
+
+fn flatten_mapped_with_root(
+    src: &str,
+    base_dir: Option<&Path>,
+    root_canonical: Option<PathBuf>,
+    opts: &FlattenOpts,
+) -> Result<(String, SourceMap), FlattenError> {
+    if src.len() > MAX_OUTPUT_BYTES {
+        return Err(FlattenError::TooLarge(format!(
+            "the flattened source exceeds {} MiB",
+            MAX_OUTPUT_BYTES >> 20
+        )));
+    }
+    let parser =
+        crate::parser::LilyPondParser::new().map_err(|e| FlattenError::TooLarge(e.to_string()))?;
     let mut ctx = ExpandCtx {
         opts,
-        ancestors: Vec::new(),
+        parser,
+        ancestors: root_canonical.into_iter().collect(),
         includes: 0,
         bytes: src.len(),
     };
@@ -166,6 +189,8 @@ pub(crate) fn flatten_mapped(
 
 struct ExpandCtx<'a> {
     opts: &'a FlattenOpts,
+    /// Reused tree-sitter parser across all included files.
+    parser: crate::parser::LilyPondParser,
     /// Canonical absolute paths of files currently open (ancestor chain).
     /// Used for circular-dependency detection.
     ancestors: Vec<PathBuf>,
@@ -177,9 +202,12 @@ struct ExpandCtx<'a> {
 /// The `\include "…"` statements of `src`, from its syntax tree (so not in
 /// comments or strings): each statement's byte range and its path, the text
 /// between the quotes, as LilyPond's lexer takes it (no escapes).
-fn include_statements(src: &str) -> Result<Vec<(std::ops::Range<usize>, String)>, FlattenError> {
-    let tree = crate::parser::LilyPondParser::new()
-        .and_then(|mut p| p.parse(src))
+fn include_statements(
+    parser: &mut crate::parser::LilyPondParser,
+    src: &str,
+) -> Result<Vec<(std::ops::Range<usize>, String)>, FlattenError> {
+    let tree = parser
+        .parse(src)
         .map_err(|e| FlattenError::TooLarge(e.to_string()))?;
     let mut out = Vec::new();
     let mut cursor = tree.walk();
@@ -236,7 +264,7 @@ fn expand(
 ) -> Result<String, FlattenError> {
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
-    for (statement, raw_path) in include_statements(src)? {
+    for (statement, raw_path) in include_statements(&mut ctx.parser, src)? {
         let resolved = match resolve_include(&raw_path, base_dir, ctx.opts) {
             Ok(resolved) => resolved,
             // Kept as written: LilyPond's own files, and missing files when
@@ -262,8 +290,14 @@ fn expand(
                 chain: chain.join(" -> "),
             });
         }
+        if ctx.ancestors.len() >= MAX_INCLUDE_DEPTH {
+            return Err(FlattenError::TooLarge(format!(
+                "includes nest deeper than {MAX_INCLUDE_DEPTH} levels"
+            )));
+        }
 
-        let inc_src = read_file(&resolved)?;
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(ctx.bytes);
+        let inc_src = read_file_capped(&resolved, remaining)?;
         ctx.includes += 1;
         ctx.bytes += inc_src.len() + 2 * raw_path.len();
         if ctx.includes > MAX_INCLUDES {
@@ -352,10 +386,27 @@ fn resolve_include(
     Err(FlattenError::NotFound(PathBuf::from(raw)))
 }
 
-fn read_file(path: &Path) -> Result<String, FlattenError> {
-    std::fs::read_to_string(path).map_err(|source| FlattenError::Io {
+fn read_file_capped(path: &Path, max_bytes: usize) -> Result<String, FlattenError> {
+    let file = std::fs::File::open(path).map_err(|source| FlattenError::Io {
         path: path.to_path_buf(),
         source,
+    })?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|source| FlattenError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(FlattenError::TooLarge(format!(
+            "the flattened source exceeds {} MiB",
+            MAX_OUTPUT_BYTES >> 20
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| FlattenError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
     })
 }
 

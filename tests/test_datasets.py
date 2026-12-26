@@ -40,19 +40,18 @@ class TestLoadDocument:
     def test_load_lilypond(self):
         ly = sorted(LY_DIR.glob("*.ly"))[0]
         doc = load_document(ly)
-        # A MusicDocument exposes to_score(); use it as a smoke check.
-        assert hasattr(doc, "to_score")
+        assert isinstance(doc, lytk.Score)
 
     def test_load_mxl(self):
         mxl = sorted(MXL_DIR.glob("*.mxl"))[0]
         doc = load_document(mxl)
-        arr = __import__("lytk").to_note_array(doc, 24)
+        arr = lytk.to_note_array(doc, 24)
         assert arr.ndim == 2 and arr.shape[1] == 4
 
     def test_load_midi(self):
         midi = sorted(MIDI_DIR.glob("*.mid*"))[0]
         doc = load_document(midi)
-        assert hasattr(doc, "to_score")
+        assert isinstance(doc, lytk.Score)
 
     def test_unsupported_extension(self, tmp_path):
         f = tmp_path / "x.txt"
@@ -77,7 +76,7 @@ class TestFolderDataset:
         ds = FolderDataset(_small_ly_folder(tmp_path, 3))
         docs = list(ds)
         assert len(docs) == 3
-        assert all(hasattr(d, "to_score") for d in docs)
+        assert all(isinstance(d, lytk.Score) for d in docs)
 
     def test_to_note_arrays(self, tmp_path):
         ds = FolderDataset(_small_ly_folder(tmp_path, 3))
@@ -279,12 +278,7 @@ class TestFormatCoverage:
         assert any(n.endswith(".abc") for n in ds.filenames)
 
     def test_extensions_match_the_cli(self):
-        """`lytk.cli` and the dataset loader must accept the same formats.
-
-        They keep separate lists (the CLI produces Scores, the loader produces
-        MusicDocuments); this catches one gaining a format without the other,
-        which is how ABC and **kern came to be silently undiscoverable.
-        """
+        """`lytk.cli` and the dataset loader share the same format registry."""
         from lytk.cli import _EXT_FORMAT
 
         assert SUPPORTED_EXTENSIONS == set(_EXT_FORMAT)
@@ -482,7 +476,23 @@ class TestMovementsAndReadingOptions:
 
     def test_quantize_reaches_the_midi_reader(self):
         ds = FolderDataset(MIDI_DIR, recursive=False, quantize=16)
-        assert len(ds) > 0 and hasattr(ds[0], "to_score")
+        assert len(ds) > 0 and isinstance(ds[0], lytk.Score)
+
+    def test_split_rejects_zero_or_negative_ratios(self, tmp_path):
+        ds = FolderDataset(_small_ly_folder(tmp_path, 3))
+        with pytest.raises(ValueError):
+            ds.split((0.0, 0.0))
+        with pytest.raises(ValueError):
+            ds.split((-0.5, 1.5))
+
+    def test_dataset_is_picklable(self, tmp_path):
+        import pickle
+
+        ds = FolderDataset(_small_ly_folder(tmp_path, 2))
+        _ = ds[0]  # populate internal single-source cache
+        restored = pickle.loads(pickle.dumps(ds))
+        assert restored.ids == ds.ids
+        assert restored[0] == ds[0]
 
 
 class TestCacheKeys:

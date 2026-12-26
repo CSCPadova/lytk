@@ -25,19 +25,16 @@ INTRO = """\
 
 `import lytk` gives everything below; `lytk.__version__` is the version.
 
-- **Errors.** Readers (`from_*`, `Score.from_json`/`from_dict`,
-  `MusicDocument.from_json`, `flatten`) raise `lytk.ParseError`, a
-  `ValueError`, when the input cannot be read, and `OSError` when a file
-  cannot be opened. `strict=True` LilyPond readers raise
+- **Errors.** Readers (`from_*`, `Score.from_json`/`from_dict`, `flatten`)
+  raise `lytk.ParseError`, a `ValueError`, when the input cannot be read, and
+  `OSError` when a file cannot be opened. `strict=True` LilyPond readers raise
   `lytk.LilyPondSyntaxError`, a `ParseError`, when the reading has an error.
   Writers (`to_*`) raise `ValueError` when a score cannot be written. Any
   function may raise `lytk.InternalError`, a bug in lytk.
 - **Positions** (`Diagnostic`, `HeaderField`, `Token`) are character
   offsets: `text[d.start:d.end]` is the span.
-- **One LilyPond parse.** `from_lilypond_string` and
-  `from_lilypond_music_string` (and their file twins) run the same parse,
-  walk and assembly: the Music tree of `MusicDocument` is lifted from the
-  `Score`. Whatever one accepts, the other accepts too.
+- **Paths.** Every file reader, file writer, `flatten`, `flatten_string`, and
+  `check_lilypond` accepts either `str` or `os.PathLike[str]`.
 """
 
 
@@ -55,9 +52,6 @@ def all_sections(init: str) -> list[tuple[str, list[str]]]:
             if not sections:
                 raise SystemExit(f"{m.group(1)} in __all__ before any section comment")
             sections[-1][1].append(m.group(1))
-    extra = re.search(r"^__all__ \+= \[(.*?)\]", init, re.M)
-    if extra:
-        sections.append(("MIDI", re.findall(r'"(\w+)"', extra.group(1))))
     return sections
 
 
@@ -149,26 +143,29 @@ def render() -> str:
             out += render_entry(stubs[name], stubs)
     if missing:
         raise SystemExit(f"no stub for {', '.join(missing)} in src/lytk/_core.pyi")
-    # lytk.datasets: its own module, documented from the source.
-    datasets = definitions((ROOT / "src/lytk/datasets/base.py").read_text())
-    exported = re.findall(
-        r'"(\w+)"', re.search(r"__all__ = \[(.*?)\]", (ROOT / "src/lytk/datasets/__init__.py").read_text(), re.S).group(1)
-    )
-    out += "\n## Datasets (`lytk.datasets`)\n\n"
-    for name in exported:
-        if name in datasets:
-            out += render_entry(datasets[name], datasets)
-    constants = [n for n in exported if n not in datasets]
-    if constants:
-        out += "### Constants\n\n"
-        sys.path.insert(0, str(ROOT / "src"))
-        import lytk.datasets as lds
-
-        for name in constants:
-            value = getattr(lds, name)
-            shown = sorted(value) if isinstance(value, (set, frozenset)) else value
-            out += f"- `{name}`: `{shown!r}`\n"
-        out += "\n"
+    # lytk.datasets and lytk.metrics: separate modules, documented from source.
+    for heading, source_rel, init_rel, mod_name in (
+        ("Datasets (`lytk.datasets`)", "src/lytk/datasets/base.py", "src/lytk/datasets/__init__.py", "lytk.datasets"),
+        ("Evaluation metrics (`lytk.metrics`)", "src/lytk/metrics.py", "src/lytk/metrics.py", "lytk.metrics"),
+    ):
+        defs = definitions((ROOT / source_rel).read_text())
+        exported = re.findall(
+            r'"(\w+)"', re.search(r"__all__ = \[(.*?)\]", (ROOT / init_rel).read_text(), re.S).group(1)
+        )
+        out += f"\n## {heading}\n\n"
+        for name in exported:
+            if name in defs:
+                out += render_entry(defs[name], defs)
+        constants = [n for n in exported if n not in defs]
+        if constants:
+            out += "### Constants\n\n"
+            sys.path.insert(0, str(ROOT / "src"))
+            mod = __import__(mod_name, fromlist=["*"])
+            for name in constants:
+                value = getattr(mod, name)
+                shown = sorted(value) if isinstance(value, (set, frozenset)) else value
+                out += f"- `{name}`: `{shown!r}`\n"
+            out += "\n"
     return out.rstrip() + "\n"
 
 

@@ -1,24 +1,18 @@
-//! Read-only **structured note navigation** for a Layer-2 [`Score`], exposed to
-//! Python as typed, walkable objects.
+//! Read-only **structured note navigation** for [`Score`], exposed to Python
+//! as typed, walkable objects.
 //!
 //! Complements the flat `Score.notes()` tuples and the `to_dict()` JSON blob
 //! with a typed `Part → Measure → Voice → Note/Rest/Chord` tree (each note
-//! carrying a [`Pitch`]). Callers can iterate measures and voices directly
-//! instead of re-deriving structure from a dict:
-//!
-//! ```python
-//! for part in score.iter_parts():
-//!     for measure in part.measures:
-//!         for voice in measure.voices:
-//!             for el in voice.elements:
-//!                 ...  # Note / Rest / Chord
-//! ```
-//!
-//! Every wrapper owns a clone of its IR node, so the objects outlive the parent
-//! score and never alias mutable state — this view is strictly read-only.
+//! carrying a [`Pitch`]). Every wrapper owns a clone of its IR node, so the
+//! objects outlive the parent score and never alias mutable state.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use pyo3::prelude::*;
 
+use crate::ir::articulation::StartStop;
+use crate::ir::direction::Barline;
 use crate::ir::duration::Duration;
 use crate::ir::measure::Measure;
 use crate::ir::note::{Chord, Note, Rest, VoiceElement};
@@ -38,9 +32,14 @@ fn duration_fraction(d: &Duration) -> (i64, i64) {
     (*f.numer(), *f.denom())
 }
 
-/// Integer-semitone part of a chromatic alteration (1 = sharp, -1 = flat).
-fn alter_int(p: &Pitch) -> i32 {
-    *p.alter.numer() / *p.alter.denom()
+fn barline_dict<'py>(py: Python<'py>, bl: &Barline) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let d = pyo3::types::PyDict::new_bound(py);
+    d.set_item("style", bl.style.as_str())?;
+    d.set_item("repeat", bl.repeat_direction.map(|r| r.as_str()))?;
+    d.set_item("repeat_times", bl.repeat_times)?;
+    d.set_item("ending_number", bl.ending_number)?;
+    d.set_item("ending_type", bl.ending_type.map(|e| e.as_str()))?;
+    Ok(d)
 }
 
 // ---------------------------------------------------------------------------
@@ -48,8 +47,8 @@ fn alter_int(p: &Pitch) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// A note's pitch: diatonic step, chromatic alteration, octave, MIDI number.
-#[pyclass(name = "Pitch", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Pitch", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PyPitch {
     pub(crate) inner: Pitch,
 }
@@ -62,10 +61,16 @@ impl PyPitch {
         self.inner.step.name().to_string()
     }
 
-    /// Chromatic alteration in whole semitones (1 = sharp, -1 = flat).
+    /// Chromatic alteration in semitones (1.0 = sharp, -1.0 = flat, 0.5 = quarter-sharp).
     #[getter]
-    fn alter(&self) -> i32 {
-        alter_int(&self.inner)
+    fn alter(&self) -> f64 {
+        *self.inner.alter.numer() as f64 / *self.inner.alter.denom() as f64
+    }
+
+    /// Exact chromatic alteration as a ``(numerator, denominator)`` fraction of a semitone.
+    #[getter]
+    fn alter_fraction(&self) -> (i32, i32) {
+        (*self.inner.alter.numer(), *self.inner.alter.denom())
     }
 
     /// Octave number (middle C = octave 4).
@@ -83,15 +88,26 @@ impl PyPitch {
     /// Scientific pitch name with accidentals, e.g. ``"C#4"`` / ``"Eb3"``.
     #[getter]
     fn name(&self) -> String {
-        let alter = alter_int(&self.inner);
-        let acc = if alter > 0 {
-            "#".repeat(alter as usize)
-        } else if alter < 0 {
-            "b".repeat((-alter) as usize)
+        let acc = if self.inner.alter.is_integer() {
+            let a = self.inner.alter.to_integer();
+            if a > 0 {
+                "#".repeat(a as usize)
+            } else if a < 0 {
+                "b".repeat((-a) as usize)
+            } else {
+                String::new()
+            }
         } else {
-            String::new()
+            let f = self.alter();
+            format!("{f:+}")
         };
         format!("{}{}{}", self.inner.step.name(), acc, self.inner.octave)
+    }
+
+    fn __hash__(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.inner.hash(&mut h);
+        h.finish()
     }
 
     fn __repr__(&self) -> String {
@@ -104,8 +120,8 @@ impl PyPitch {
 // ---------------------------------------------------------------------------
 
 /// A single pitched note.
-#[pyclass(name = "Note", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Note", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyNote {
     pub(crate) inner: Note,
 }
@@ -156,6 +172,51 @@ impl PyNote {
         self.inner.is_grace
     }
 
+    /// Whether this grace note carries a slash (acciaccatura).
+    #[getter]
+    fn grace_slash(&self) -> bool {
+        self.inner.grace_slash
+    }
+
+    /// Whether this grace note follows its principal note (``\afterGrace``).
+    #[getter]
+    fn after_grace(&self) -> bool {
+        self.inner.after_grace
+    }
+
+    /// Whether this is a cue-size note.
+    #[getter]
+    fn is_cue(&self) -> bool {
+        self.inner.is_cue
+    }
+
+    /// Number of tremolo strokes on this note (0 if none).
+    #[getter]
+    fn tremolo_marks(&self) -> u8 {
+        self.inner.tremolo_marks
+    }
+
+    /// Stem direction (``"up"``, ``"down"``, ``"none"``, ``"double"``) or ``None``.
+    #[getter]
+    fn stem_direction(&self) -> Option<String> {
+        self.inner.stem_direction.map(|s| s.as_str().to_string())
+    }
+
+    /// Notehead shape name (e.g. ``"x"``, ``"diamond"``) or ``None``.
+    #[getter]
+    fn notehead(&self) -> Option<String> {
+        self.inner.notehead.map(|n| n.as_str().to_string())
+    }
+
+    /// Fermata shape name (e.g. ``"normal"``, ``"angled"``) or ``None``.
+    #[getter]
+    fn fermata(&self) -> Option<String> {
+        self.inner
+            .fermata
+            .as_ref()
+            .map(|f| f.shape.as_str().to_string())
+    }
+
     /// The MIDI velocity (1–127) the note was played with, when known (from a
     /// MIDI file or a MusicXML ``dynamics`` attribute); ``None`` otherwise.
     #[getter]
@@ -173,6 +234,16 @@ impl PyNote {
             .collect()
     }
 
+    /// Slur events on this note, as ``(type, number)`` tuples.
+    #[getter]
+    fn slurs(&self) -> Vec<(String, u8)> {
+        self.inner
+            .slurs
+            .iter()
+            .map(|s| (start_stop(&s.slur_type).to_string(), s.number))
+            .collect()
+    }
+
     /// Articulation names (e.g. ``"staccato"``, ``"accent"``).
     #[getter]
     fn articulations(&self) -> Vec<String> {
@@ -181,6 +252,47 @@ impl PyNote {
             .iter()
             .map(|a| a.name.to_string())
             .collect()
+    }
+
+    /// Ornament names (e.g. ``"trill-mark"``, ``"mordent"``).
+    #[getter]
+    fn ornaments(&self) -> Vec<String> {
+        self.inner
+            .ornaments
+            .iter()
+            .map(|o| o.name.to_string())
+            .collect()
+    }
+
+    /// Technical markings as ``(name, value)`` tuples (e.g. ``("fingering", "3")``).
+    #[getter]
+    fn technicals(&self) -> Vec<(String, String)> {
+        self.inner
+            .technicals
+            .iter()
+            .map(|t| (t.name.to_string(), t.value.clone()))
+            .collect()
+    }
+
+    /// Beam events as ``(number, type)`` tuples (e.g. ``(1, "begin")``).
+    #[getter]
+    fn beams(&self) -> Vec<(u8, String)> {
+        self.inner
+            .beams
+            .iter()
+            .map(|b| (b.number, b.beam_type.to_string()))
+            .collect()
+    }
+
+    /// Tuplet ratio ``(actual, normal)`` if scaled, else ``None``.
+    #[getter]
+    fn tuplet(&self) -> Option<(u8, u8)> {
+        let d = &self.inner.duration;
+        if d.tuplet_actual != 1 || d.tuplet_normal != 1 {
+            Some((d.tuplet_actual, d.tuplet_normal))
+        } else {
+            None
+        }
     }
 
     /// Lyric syllables attached to this note.
@@ -233,8 +345,8 @@ impl PyNote {
 }
 
 /// A rest (silence) or spacer.
-#[pyclass(name = "Rest", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Rest", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyRest {
     pub(crate) inner: Rest,
 }
@@ -279,8 +391,8 @@ impl PyRest {
 }
 
 /// A chord — several notes sounding together with a shared duration.
-#[pyclass(name = "Chord", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Chord", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyChord {
     pub(crate) inner: Chord,
 }
@@ -346,19 +458,11 @@ fn element_to_py(py: Python<'_>, el: &VoiceElement) -> PyObject {
 
 /// Collect every sounding [`Note`] in an element stream (chord members included).
 fn collect_notes(elements: &[VoiceElement]) -> Vec<PyNote> {
-    let mut out = Vec::new();
-    for el in elements {
-        match el {
-            VoiceElement::Note(n) => out.push(PyNote {
-                inner: (**n).clone(),
-            }),
-            VoiceElement::Chord(c) => {
-                out.extend(c.notes.iter().map(|n| PyNote { inner: n.clone() }))
-            }
-            VoiceElement::Rest(_) => {}
-        }
-    }
-    out
+    elements
+        .iter()
+        .flat_map(VoiceElement::notes)
+        .map(|n| PyNote { inner: n.clone() })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -366,8 +470,8 @@ fn collect_notes(elements: &[VoiceElement]) -> Vec<PyNote> {
 // ---------------------------------------------------------------------------
 
 /// A voice within a measure — one rhythmic stream of notes/rests/chords.
-#[pyclass(name = "Voice", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Voice", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyVoice {
     pub(crate) inner: Voice,
 }
@@ -411,8 +515,8 @@ impl PyVoice {
 }
 
 /// A single measure / bar.
-#[pyclass(name = "Measure", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Measure", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyMeasure {
     pub(crate) inner: Measure,
 }
@@ -443,6 +547,12 @@ impl PyMeasure {
         self.inner.senza_misura
     }
 
+    /// Number of preceding measures repeated by a measure-repeat sign, or *None*.
+    #[getter]
+    fn measure_repeat(&self) -> Option<u8> {
+        self.inner.measure_repeat
+    }
+
     /// Time signature taking effect here, as ``(beats, beat_type, symbol)``,
     /// or *None* if unchanged from the previous measure.
     #[getter]
@@ -468,6 +578,73 @@ impl PyMeasure {
             .as_ref()
             .and_then(|a| a.key.as_ref())
             .map(|k| (k.fifths, k.mode.as_str().to_string()))
+    }
+
+    /// Clefs taking effect at this measure, mapping 1-based staff number to
+    /// ``(sign, line, octave_change)``.
+    #[getter]
+    fn clefs(&self) -> HashMap<u8, (String, u8, i8)> {
+        self.inner
+            .attributes
+            .as_ref()
+            .map(|a| {
+                a.clefs
+                    .iter()
+                    .map(|(&staff, c)| {
+                        (
+                            staff,
+                            (c.sign.as_str().to_string(), c.line, c.octave_change),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Chord symbols (harmonies) in this measure, as dicts with ``root``,
+    /// ``kind``, ``bass``, ``offset`` (quarter notes) and ``function``.
+    #[getter]
+    fn harmonies<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        self.inner
+            .harmonies
+            .iter()
+            .map(|h| {
+                let d = pyo3::types::PyDict::new_bound(py);
+                d.set_item("root", (h.root.step.name(), h.root.alter))?;
+                d.set_item("kind", h.kind.as_str())?;
+                d.set_item("bass", h.bass.as_ref().map(|b| (b.step.name(), b.alter)))?;
+                let off_q = (*h.offset.numer() as f64 / *h.offset.denom() as f64) * 4.0;
+                d.set_item("offset", off_q)?;
+                d.set_item("function", h.function.clone())?;
+                Ok(d)
+            })
+            .collect()
+    }
+
+    /// Left barline metadata dict, or *None*.
+    #[getter]
+    fn left_barline<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
+        self.inner
+            .left_barline
+            .as_ref()
+            .map(|b| barline_dict(py, b))
+            .transpose()
+    }
+
+    /// Right barline metadata dict, or *None*.
+    #[getter]
+    fn right_barline<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
+        self.inner
+            .right_barline
+            .as_ref()
+            .map(|b| barline_dict(py, b))
+            .transpose()
     }
 
     /// The measure's voices.
@@ -504,8 +681,8 @@ impl PyMeasure {
 }
 
 /// A single instrument part — a sequence of measures.
-#[pyclass(name = "Part", module = "lytk._core", frozen)]
-#[derive(Clone)]
+#[pyclass(name = "Part", module = "lytk", frozen, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyPart {
     pub(crate) inner: Part,
 }
@@ -539,7 +716,7 @@ impl PyPart {
         self.inner.part_id.clone()
     }
 
-    /// MIDI program number.
+    /// MIDI program number (0-indexed General MIDI program).
     #[getter]
     fn midi_program(&self) -> u8 {
         self.inner.midi_program
@@ -551,7 +728,7 @@ impl PyPart {
         self.inner.midi_instrument.clone()
     }
 
-    /// MIDI channel (0-based).
+    /// MIDI channel (1–16, or 0 if unset).
     #[getter]
     fn midi_channel(&self) -> u8 {
         self.inner.midi_channel
@@ -599,8 +776,8 @@ impl PyPart {
 }
 
 /// String label for a tie/slur start-stop value.
-fn start_stop(s: &crate::ir::articulation::StartStop) -> &'static str {
-    use crate::ir::articulation::StartStop::*;
+fn start_stop(s: &StartStop) -> &'static str {
+    use StartStop::*;
     match s {
         Start => "start",
         Stop => "stop",

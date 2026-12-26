@@ -2,8 +2,7 @@
 
 use _core::adapters::ir_to_ly::IrToLyAdapter;
 use _core::adapters::ly_to_ir::{check, header_fields, LyToIrAdapter};
-use _core::adapters::{FromIrAdapter, FromMusicAdapter, ToIrAdapter};
-use _core::ir::lift::lift_to_music;
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::note::VoiceElement;
 use _core::ir::pitch::PitchStep;
 use _core::ir::Score;
@@ -177,11 +176,6 @@ fn every_header_field_is_written_in_order() {
     );
     let again = read(&out).metadata;
     assert_eq!(again.extra, score.metadata.extra);
-    // The Music path writes the same block.
-    let music = IrToLyAdapter::new()
-        .convert_music(&lift_to_music(&score))
-        .unwrap();
-    assert!(music.contains(&header.join("\n")), "{music}");
 }
 
 /// (step, alter, octave) of the first part's notes.

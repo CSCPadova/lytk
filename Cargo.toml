@@ -1,6 +1,6 @@
 [package]
 name = "lytk"
-version = "0.6.6"
+version = "0.7.0"
 edition = "2021"
 # Floor set by our oldest dependency (clap 4.6). Matters because the PyPI sdist
 # is compiled on the user's own toolchain.
@@ -10,7 +10,6 @@ description = "Fast music-notation conversion and augmentation: LilyPond, MusicX
 authors = ["Matteo Spanio <spanio@dei.unipd.it>"]
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/CSCPadova/lytk"
 repository = "https://github.com/CSCPadova/lytk"
 documentation = "https://github.com/CSCPadova/lytk/tree/master/docs"
 

@@ -10,14 +10,12 @@ mod emit;
 mod helpers;
 mod lyrics;
 mod maps;
-mod music_emit;
 mod parts;
 #[cfg(test)]
 mod tests;
 
 use crate::ir::duration::Frac;
 use crate::ir::language::{PitchLanguage, PitchMode};
-use crate::ir::music::MusicDocument;
 use crate::ir::note::VoiceElement;
 use crate::ir::score::{PartGroup, Score, ScoreChild};
 use crate::ir::voice::Voice;
@@ -136,19 +134,6 @@ impl FromIrAdapter for IrToLyAdapter {
     }
 }
 
-impl super::FromMusicAdapter for IrToLyAdapter {
-    fn convert_music(&self, doc: &MusicDocument) -> Result<String> {
-        let lang = doc.metadata.pitch_language.unwrap_or(self.language);
-        let mode = doc.metadata.pitch_mode;
-        Ok(music_emit::emit_music_document(
-            doc,
-            &self.version,
-            lang,
-            mode,
-        ))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Emission helpers
 // ---------------------------------------------------------------------------
@@ -177,10 +162,10 @@ fn emit_paper(score: &Score, lines: &mut Vec<String>) {
 
     let mut paper_lines: Vec<String> = Vec::new();
     if let Some(h) = layout.page_height {
-        paper_lines.push(format!("  page-height = {h:.2}\\cm"));
+        paper_lines.push(format!("  paper-height = {h:.2}\\cm"));
     }
     if let Some(w) = layout.page_width {
-        paper_lines.push(format!("  page-width = {w:.2}\\cm"));
+        paper_lines.push(format!("  paper-width = {w:.2}\\cm"));
     }
     if let Some(v) = layout.left_margin {
         paper_lines.push(format!("  left-margin = {v:.2}\\cm"));
@@ -299,6 +284,7 @@ fn emit_part_ref(part: &Part, indent: usize, lines: &mut Vec<String>) {
         } else {
             None
         };
+        let escaped_name = helpers::escape_ly_string(&part.name);
         lines.push(format!("{pad}\\new PianoStaff <<"));
         for staff_num in 1..=part.staves {
             let staff_var = format!("{}Staff{}", var, roman(staff_num));
@@ -306,22 +292,19 @@ fn emit_part_ref(part: &Part, indent: usize, lines: &mut Vec<String>) {
                 // Name this staff's voice so \lyricsto can target it, then
                 // attach the lyrics below the staff.
                 lines.push(format!(
-                    "{pad}  \\new Staff = \"{} {}\" << \\new Voice = \"{voice_name}\" \\{staff_var}",
-                    part.name, staff_num
+                    "{pad}  \\new Staff = \"{escaped_name} {staff_num}\" << \\new Voice = \"{voice_name}\" \\{staff_var}",
                 ));
                 emit_lyrics_refs(part, Some(staff_num), &voice_name, indent + 4, lines);
                 lines.push(format!("{pad}  >>"));
             } else if lyrics::staff_sings(part, Some(staff_num)) {
                 lines.push(format!(
-                    "{pad}  \\new Staff = \"{} {}\" << \\{staff_var}",
-                    part.name, staff_num
+                    "{pad}  \\new Staff = \"{escaped_name} {staff_num}\" << \\{staff_var}",
                 ));
                 emit_lyrics_refs(part, Some(staff_num), &voice_name, indent + 4, lines);
                 lines.push(format!("{pad}  >>"));
             } else {
                 lines.push(format!(
-                    "{pad}  \\new Staff = \"{} {}\" \\{staff_var}",
-                    part.name, staff_num
+                    "{pad}  \\new Staff = \"{escaped_name} {staff_num}\" \\{staff_var}",
                 ));
             }
         }

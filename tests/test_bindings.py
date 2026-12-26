@@ -288,13 +288,12 @@ class TestNoteNavigation:
         assert all(isinstance(x, int) for x in (onset, dur, pitch, vel))
         assert 0 <= pitch <= 127
 
-    def test_music_document_notes_and_metadata(self):
-        doc = lytk.from_musicxml(str(FIXTURE_XML)).to_music_document()
-        assert isinstance(doc.notes(), list)
-        # Mirrored metadata getters (parity with Score).
-        assert hasattr(doc, "subtitle")
-        assert hasattr(doc, "arranger")
-        assert hasattr(doc, "language")
+    def test_score_metadata_getters(self):
+        score = lytk.from_musicxml(str(FIXTURE_XML))
+        assert hasattr(score, "subtitle")
+        assert hasattr(score, "arranger")
+        assert hasattr(score, "language")
+        assert hasattr(score, "lyricist")
 
 
 class TestTypedErrors:
@@ -342,7 +341,6 @@ class TestExceptionHierarchy:
             lambda: lytk.from_lilypond_string("{ " * 3000 + "}" * 3000),
             lambda: lytk.Score.from_json("{ not json"),
             lambda: lytk.Score.from_dict({"not": "a score"}),
-            lambda: lytk.MusicDocument.from_json("[]"),
         ],
     )
     def test_malformed_input_is_a_parse_error(self, read):
@@ -407,12 +405,10 @@ class TestDiagnostics:
         for music in (
             lytk.from_lilypond_string(text),
             lytk.from_lilypond(str(path)),
-            lytk.from_lilypond_music_string(text),
-            lytk.from_lilypond_music(str(path)),
         ):
             assert [d.code for d in music.diagnostics] == ["ignored-include", "unknown-command"]
             assert "diagnostic" not in music.to_json()
-        assert lytk.from_musicxml_string(lytk.to_musicxml(music.to_score())).diagnostics == []
+        assert lytk.from_musicxml_string(lytk.to_musicxml(music)).diagnostics == []
 
     def test_strict_raises_on_errors_only(self):
         text = "{ c'4 \\noSuchCommand d'4 }"  # a warning
@@ -421,7 +417,7 @@ class TestDiagnostics:
             lytk.from_lilypond_string("{ c'4 d'4", strict=True)
         assert [d.severity for d in info.value.diagnostics] == ["error"]
         with pytest.raises(lytk.LilyPondSyntaxError, match=r"\(and 1 more error\)"):
-            lytk.from_lilypond_music_string("{ c'3 d'3 }", strict=True)
+            lytk.from_lilypond_string("{ c'3 d'3 }", strict=True)
         # Without strict the same input reads, reporting what it could not.
         assert lytk.from_lilypond_string("{ c'3 d'3 }").diagnostics[0].code == "invalid-duration"
 
@@ -442,8 +438,8 @@ class TestStringsAndHeaders:
         text = '\\header { title = "A \\"B\\"" composer = \\markup { \\bold "J. S." Bach } opus = "5" }\n{ c\'1 }'
         score = lytk.from_lilypond_string(text)
         assert score.header == {"title": 'A "B"', "composer": "J. S. Bach", "opus": "5"}
-        doc = lytk.from_lilypond_music_string('\\header { poet = "P" }\n{ c\'1 }')
-        assert (doc.lyricist, doc.header) == ("P", {"lyricist": "P"})
+        poet = lytk.from_lilypond_string('\\header { poet = "P" }\n{ c\'1 }')
+        assert (poet.lyricist, poet.header) == ("P", {"lyricist": "P"})
 
     def test_each_movement_has_its_header(self, tmp_path):
         path = tmp_path / "two.ly"
@@ -467,13 +463,6 @@ class TestStringsAndHeaders:
         assert all([d.code for d in s.diagnostics] == ["invalid-duration"] for s in scores)
         with pytest.raises(lytk.LilyPondSyntaxError):
             lytk.from_lilypond_movements_string(text, strict=True)
-
-    def test_music_movements(self, tmp_path):
-        path = tmp_path / "two.ly"
-        path.write_text('\\version "2.24.0"\n{ c\'1 }\n\\score { { d\'1 e\'1 } }\n')
-        docs = lytk.from_lilypond_music_movements(str(path))
-        assert [len(d.notes()) for d in docs] == [1, 2]
-        assert all(d.lilypond_version == lytk.LilyPondVersion("2.24") for d in docs)
 
     def test_language_files_set_the_pitch_names(self):
         score = lytk.from_lilypond_string('\\include "english.ly"\n{ cs\'4 }')
@@ -503,7 +492,7 @@ class TestLilyPondVersion:
         assert lytk.lilypond_version(text) == lytk.LilyPondVersion("2.24.0")
         assert lytk.lilypond_version("{ c'1 }") is None
         assert lytk.from_lilypond_string(text).lilypond_version == lytk.LilyPondVersion("2.24.0")
-        assert lytk.from_lilypond_music_string(text).lilypond_version.minor == 24
+        assert lytk.from_lilypond_string(text).lilypond_version.minor == 24
         assert lytk.from_lilypond_string("{ c'1 }").lilypond_version is None
         score = lytk.from_lilypond_string(text)
         assert lytk.Score.from_json(score.to_json()).lilypond_version == score.lilypond_version
@@ -520,8 +509,7 @@ class TestLilyPondVersion:
         score = lytk.from_lilypond_string("{ c'1 }")
         assert '\\version "2.24.0"' in lytk.to_lilypond(score)
         assert '\\version "2.26"' in lytk.to_lilypond(score, version="2.26")
-        doc = lytk.from_lilypond_music_string("{ c'1 }")
-        assert '\\version "2.26.0"' in lytk.to_lilypond_music(doc, version=lytk.LilyPondVersion("2.26.0"))
+        assert '\\version "2.26.0"' in lytk.to_lilypond(score, version=lytk.LilyPondVersion("2.26.0"))
         with pytest.raises(lytk.ParseError):
             lytk.to_lilypond(score, version="latest")
 
@@ -712,17 +700,6 @@ class TestHandSuppliedIr:
         with pytest.raises(ValueError, match="invalid IR"):
             lytk.Score.from_json(json.dumps(d))
 
-    def test_music_document_refuses_a_zero_tuplet_term(self):
-        d = json.loads(lytk.from_lilypond_music_string(self.LY).to_json())
-        with pytest.raises(ValueError, match="invalid IR"):
-            e = json.loads(json.dumps(d))
-            assert _set_first(e, "tuplet_actual", 0)
-            lytk.MusicDocument.from_json(json.dumps(e))
-        # A Tuplet node of the Music tree, as the ABC and Humdrum readers make them.
-        d["music"] = {"Tuplet": {"normal": 2, "actual": 0, "content": d["music"]}}
-        with pytest.raises(ValueError, match="invalid IR"):
-            lytk.MusicDocument.from_json(json.dumps(d))
-
     def test_json_carries_its_schema(self):
         d = lytk.from_lilypond_string(self.LY).to_dict()
         assert d["schema"] == 1
@@ -773,21 +750,48 @@ class TestArgumentBounds:
             lytk.Score.from_dict(d)
 
 
-# -- Review R8/R9: Layer-1 transforms, transpose_to_key, compressed MXL -------
+# -- Single-layer Score transforms, transpose_to_key, compressed MXL ----------
 
 
 LY_C_MAJOR = r"\score { \new Staff { \key c \major c'4 e' g' } }"
 
 
-def test_transforms_accept_music_document():
-    doc = lytk.from_lilypond_music_string(LY_C_MAJOR)
-    up = lytk.transpose(doc, 3)
-    assert type(up) is lytk.MusicDocument, "same type in, same type out"
-    out = lytk.to_lilypond_music(up)
+def test_score_transforms_and_pickling():
+    import pickle
+
+    score = lytk.from_lilypond_string(LY_C_MAJOR)
+    assert pickle.loads(pickle.dumps(score)) == score
+    up = lytk.transpose(score, 3)
+    assert type(up) is lytk.Score
+    out = lytk.to_lilypond(up)
     assert "\\key ees" in out and "ees" in out
-    assert type(lytk.retrograde(doc)) is lytk.MusicDocument
-    assert type(lytk.invert(doc)) is lytk.MusicDocument
-    assert type(lytk.transpose_interval(doc, "M2")) is lytk.MusicDocument
+    assert type(lytk.retrograde(score)) is lytk.Score
+    assert type(lytk.invert(score)) is lytk.Score
+    assert type(lytk.transpose_interval(score, "M2")) is lytk.Score
+
+
+def test_pathlike_arguments(tmp_path):
+    score = lytk.from_musicxml(FIXTURE_XML)
+    ly_out = tmp_path / "out.ly"
+    xml_out = tmp_path / "out.xml"
+    abc_out = tmp_path / "out.abc"
+    krn_out = tmp_path / "out.krn"
+    mid_out = tmp_path / "out.mid"
+    lytk.to_lilypond(score, ly_out)
+    lytk.to_musicxml(score, xml_out)
+    lytk.to_abc(score, abc_out)
+    lytk.to_humdrum(score, krn_out)
+    lytk.to_midi(score, mid_out)
+    assert lytk.from_lilypond(ly_out).num_parts >= 1
+    assert lytk.from_musicxml(xml_out).num_parts >= 1
+    assert lytk.from_abc(abc_out).num_parts >= 1
+    assert lytk.from_humdrum(krn_out).num_parts >= 1
+    assert lytk.from_midi(mid_out).num_parts >= 1
+    # flatten_string and check_lilypond accept Path objects too.
+    (tmp_path / "inc.ily").write_text("{ c'4 }\n")
+    flat = lytk.flatten_string('\\include "inc.ily"\n', base_dir=tmp_path, include_paths=[tmp_path])
+    assert "c'4" in flat
+    assert lytk.check_lilypond('\\include "inc.ily"\n', semantic=True, base_dir=tmp_path, include_paths=[]) == []
 
 
 def test_transpose_to_key():

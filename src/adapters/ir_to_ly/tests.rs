@@ -861,12 +861,16 @@ fn test_emit_non_arpeggio() {
 
 #[test]
 fn test_emit_after_grace() {
+    let main = make_note(PitchStep::C, 5, Duration::quarter());
     let mut n = make_note(PitchStep::D, 5, Duration::sixteenth());
     n.is_grace = true;
     n.after_grace = true;
     let voice = Voice {
         number: 1,
-        elements: vec![VoiceElement::Note(Box::new(n))],
+        elements: vec![
+            VoiceElement::Note(Box::new(main)),
+            VoiceElement::Note(Box::new(n)),
+        ],
     };
     let mut measure = Measure::new(1);
     measure.voices.push(voice);
@@ -877,8 +881,8 @@ fn test_emit_after_grace() {
     let adapter = IrToLyAdapter::new();
     let ly = adapter.convert(&score).unwrap();
     assert!(
-        ly.contains("\\afterGrace"),
-        "should emit \\afterGrace: {}",
+        ly.contains("\\afterGrace c''4 { d''16 }"),
+        "should emit valid \\afterGrace <main> {{ <grace> }}: {}",
         ly
     );
 }
@@ -1001,13 +1005,13 @@ fn test_emit_paper_block() {
     );
     assert!(ly.contains("\\paper {"), "should emit paper block: {}", ly);
     assert!(
-        ly.contains("page-height = 29.70\\cm"),
-        "should emit page height: {}",
+        ly.contains("paper-height = 29.70\\cm"),
+        "should emit paper height: {}",
         ly
     );
     assert!(
-        ly.contains("page-width = 21.00\\cm"),
-        "should emit page width: {}",
+        ly.contains("paper-width = 21.00\\cm"),
+        "should emit paper width: {}",
         ly
     );
     assert!(

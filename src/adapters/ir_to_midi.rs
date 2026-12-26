@@ -34,14 +34,13 @@ use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, T
 use super::dynamics_velocity::{lilypond_equalizer, lilypond_volume, LILYPOND_DEFAULT_VOLUME};
 use super::{AdapterError, FromIrAdapter, Result};
 use crate::ir::articulation::{Articulation, LyricSyllable, StartStop, SyllabicType, WedgeType};
-use crate::ir::direction::EndingType;
 use crate::ir::direction::PedalType;
-use crate::ir::direction::{BarlineType, RepeatDirection};
 use crate::ir::duration::Frac;
 use crate::ir::duration::NoteType;
-use crate::ir::measure::{ClefSign, KeyMode, KeySignature, Measure, TimeSignature};
+use crate::ir::measure::{ClefSign, KeyMode, TimeSignature};
 use crate::ir::note::{Note, VoiceElement};
 use crate::ir::part::Part;
+use crate::ir::score::PlayedBars as Bars;
 use crate::ir::voice::Voice;
 use crate::ir::Score;
 
@@ -89,7 +88,7 @@ impl IrToMidiAdapter {
 
     /// Set the output divisions (ticks per quarter note).
     pub fn with_divisions(mut self, divisions: u16) -> Self {
-        self.divisions = divisions.max(1);
+        self.divisions = divisions.clamp(1, u15::max_value().as_int());
         self
     }
 
@@ -190,19 +189,6 @@ impl FromIrAdapter for IrToMidiAdapter {
     }
 }
 
-impl super::FromMusicAdapter for IrToMidiAdapter {
-    fn convert_music(&self, _doc: &crate::ir::music::MusicDocument) -> Result<String> {
-        Err(AdapterError::Unsupported(
-            "MIDI is binary; use write_music()".into(),
-        ))
-    }
-
-    fn write_music(&self, doc: &crate::ir::music::MusicDocument, path: &Path) -> Result<()> {
-        let score = crate::ir::lower::lower_to_score(doc);
-        self.write(&score, path)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Positions → ticks
 // ---------------------------------------------------------------------------
@@ -233,237 +219,6 @@ impl Clock {
         let on = on.max(0) as u64;
         (on, (off.max(0) as u64).max(on + 1))
     }
-}
-
-// ---------------------------------------------------------------------------
-// Bars and the order they are played in
-// ---------------------------------------------------------------------------
-
-/// Written length of a voice element; grace notes take no time.
-fn metric_len(e: &VoiceElement) -> Frac {
-    if is_grace(e) {
-        return zero();
-    }
-    match e {
-        VoiceElement::Note(n) => n.duration.actual_duration(),
-        VoiceElement::Rest(r) => r.duration.actual_duration(),
-        VoiceElement::Chord(c) => c.duration.actual_duration(),
-    }
-}
-
-fn is_grace(e: &VoiceElement) -> bool {
-    match e {
-        VoiceElement::Note(n) => n.is_grace,
-        VoiceElement::Chord(c) => c.notes.iter().any(|n| n.is_grace),
-        VoiceElement::Rest(_) => false,
-    }
-}
-
-/// How long a measure's music lasts: its longest voice.
-fn content_len(m: &Measure) -> Frac {
-    m.voices
-        .iter()
-        .map(|v| v.elements.iter().map(metric_len).sum::<Frac>())
-        .max()
-        .unwrap_or_else(zero)
-}
-
-/// Repeat and ending marks of one measure index, gathered over all parts.
-#[derive(Clone, Default)]
-struct Marks {
-    forward: bool,
-    backward: bool,
-    times: Option<u8>,
-    ending: Option<u8>,
-    ending_end: bool,
-}
-
-/// The score's bars: each measure index's length, meter and key, and the
-/// order the bars are played in with their start positions.
-struct Bars {
-    len: Vec<Frac>,
-    meter: Vec<Option<TimeSignature>>,
-    key: Vec<Option<KeySignature>>,
-    /// Played measure indices.
-    order: Vec<usize>,
-    /// Start (whole notes) of each played bar.
-    start: Vec<Frac>,
-    /// Where the music ends.
-    end: Frac,
-}
-
-impl Bars {
-    fn new(parts: &[&Part], unfold: bool) -> Bars {
-        let n = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
-        let (mut meter, mut key) = (None, None);
-        let mut bars = Bars {
-            len: Vec::with_capacity(n),
-            meter: Vec::with_capacity(n),
-            key: Vec::with_capacity(n),
-            order: Vec::new(),
-            start: Vec::new(),
-            end: zero(),
-        };
-        let mut marks = vec![Marks::default(); n + 1];
-        for i in 0..n {
-            let at: Vec<&Measure> = parts.iter().filter_map(|p| p.measures.get(i)).collect();
-            let attrs = || at.iter().filter_map(|m| m.attributes.as_ref());
-            if let Some(t) = attrs().find_map(|a| a.time.clone()) {
-                meter = Some(t);
-            }
-            if let Some(k) = attrs().find_map(|a| a.key) {
-                key = Some(k);
-            }
-            let content = at.iter().map(|m| content_len(m)).max().unwrap_or_else(zero);
-            let meter_len = meter
-                .as_ref()
-                .map(TimeSignature::beats_fraction)
-                .filter(|l| *l > zero())
-                .unwrap_or_else(|| Frac::from_integer(1));
-            bars.len
-                .push(if content > zero() { content } else { meter_len });
-            bars.meter.push(meter.clone());
-            bars.key.push(key);
-            for m in &at {
-                read_marks(m, i, &mut marks);
-            }
-        }
-        bars.order = if unfold {
-            played_order(&marks[..n])
-        } else {
-            (0..n).collect()
-        };
-        let mut pos = zero();
-        for &i in &bars.order {
-            bars.start.push(pos);
-            pos += bars.len[i];
-        }
-        bars.end = pos;
-        bars
-    }
-}
-
-fn read_marks(m: &Measure, i: usize, marks: &mut [Marks]) {
-    for (b, left) in [(&m.left_barline, true), (&m.right_barline, false)] {
-        let Some(b) = b else { continue };
-        let forward = b.repeat_direction == Some(RepeatDirection::Forward)
-            || matches!(b.style, BarlineType::RepeatForward);
-        let backward = b.repeat_direction == Some(RepeatDirection::Backward)
-            || matches!(
-                b.style,
-                BarlineType::RepeatBackward | BarlineType::RepeatBoth
-            );
-        if forward {
-            // A forward repeat on a right barline opens the next bar.
-            marks[if left { i } else { i + 1 }].forward = true;
-        }
-        if backward && !left {
-            marks[i].backward = true;
-            if b.style == BarlineType::RepeatBoth {
-                marks[i + 1].forward = true;
-            }
-        }
-        if b.repeat_times.is_some() {
-            marks[i].times = marks[i].times.or(b.repeat_times);
-        }
-        match b.ending_type {
-            Some(EndingType::Start) if b.ending_number.is_some() => {
-                marks[i].ending = b.ending_number
-            }
-            Some(EndingType::Stop | EndingType::Discontinue) => marks[i].ending_end = true,
-            _ => {}
-        }
-    }
-}
-
-/// The order bars are played in: volta repeats with their endings, MuseScore's
-/// rule. An ending plays on its pass (the last one also on any later pass).
-fn played_order(marks: &[Marks]) -> Vec<usize> {
-    let n = marks.len();
-    // Where each ending (starting at i) stops.
-    let ending_end = |i: usize| -> usize {
-        (i..n)
-            .find(|&j| {
-                marks[j].ending_end
-                    || marks[j].backward
-                    || (j + 1 < n && (marks[j + 1].ending.is_some() || marks[j + 1].forward))
-            })
-            .unwrap_or(n.saturating_sub(1))
-    };
-    // How many times the repeat opening at `start` plays.
-    let times_from = |start: usize| -> u32 {
-        let mut explicit = None;
-        let mut last_ending = 0u32;
-        for (j, m) in marks.iter().enumerate().skip(start) {
-            if j > start && m.forward {
-                break;
-            }
-            explicit = explicit.or(m.times);
-            if let Some(e) = m.ending {
-                last_ending = last_ending.max(e as u32);
-            }
-            if m.backward && m.times.is_some() {
-                explicit = m.times;
-            }
-            if m.backward && last_ending == 0 && marks.get(j + 1).is_none_or(|x| x.ending.is_none())
-            {
-                break;
-            }
-        }
-        explicit.map(u32::from).unwrap_or(last_ending.max(2))
-    };
-    let mut order = Vec::new();
-    let (mut i, mut pass, mut start) = (0usize, 1u32, 0usize);
-    let mut jumped = false;
-    let limit = n * 16 + 16;
-    while i < n && order.len() < limit {
-        if marks[i].forward && !jumped {
-            start = i;
-            pass = 1;
-        }
-        jumped = false;
-        if let Some(num) = marks[i].ending {
-            let end = ending_end(i);
-            let times = times_from(start);
-            let last = (end + 1..n)
-                .take_while(|&j| !marks[j].forward)
-                .all(|j| marks[j].ending.is_none());
-            // (Not one that closes with a repeat sign: `|: A [1 B :| C` plays
-            // A B A C.)
-            let plays = num as u32 == pass || (last && pass > num as u32 && !marks[end].backward);
-            if !plays {
-                i = end + 1;
-                continue;
-            }
-            order.extend(i..=end);
-            if marks[end].backward && pass < times {
-                pass += 1;
-                i = start;
-                jumped = true;
-                continue;
-            }
-            if num as u32 >= times || last {
-                pass = 1;
-                start = end + 1;
-            }
-            i = end + 1;
-            continue;
-        }
-        order.push(i);
-        if marks[i].backward {
-            let times = times_from(start);
-            if pass < times {
-                pass += 1;
-                i = start;
-                jumped = true;
-                continue;
-            }
-            pass = 1;
-            start = i + 1;
-        }
-        i += 1;
-    }
-    order
 }
 
 // ---------------------------------------------------------------------------
@@ -793,7 +548,7 @@ impl Player<'_> {
                 let lane = lanes.entry(lane_no).or_default();
                 let mut pos = bar;
                 for e in &v.elements {
-                    if is_grace(e) {
+                    if e.is_grace() {
                         let group = grace_group(e, transpose);
                         let after = matches!(e, VoiceElement::Note(n) if n.after_grace)
                             || matches!(e, VoiceElement::Chord(c) if c.notes.iter().any(|n| n.after_grace));
@@ -806,7 +561,7 @@ impl Player<'_> {
                     }
                     place_after_graces(lane, lane_no, &mut sounds);
                     place_graces(lane, lane_no, pos, &mut sounds);
-                    let len = metric_len(e);
+                    let len = e.metric_duration();
                     match e {
                         VoiceElement::Rest(r) => {
                             for dm in &r.dynamics {
@@ -1041,7 +796,7 @@ fn place_graces(lane: &mut Lane, lane_no: u8, beat: Frac, sounds: &mut Vec<Sound
         .iter()
         .map(|g| g.first().map_or(zero(), |n| n.1))
         .sum();
-    let begin = beat - total * grace_factor();
+    let begin = (beat - total * grace_factor()).max(zero());
     for &i in &lane.last_main {
         if sounds[i].start < begin && sounds[i].end > begin {
             sounds[i].end = begin;

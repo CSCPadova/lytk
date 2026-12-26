@@ -4,7 +4,7 @@
 
 use _core::adapters::abc_to_ir::AbcToIrAdapter;
 use _core::adapters::ir_to_abc::IrToAbcAdapter;
-use _core::adapters::{FromMusicAdapter, ToIrAdapter};
+use _core::adapters::{FromIrAdapter, ToIrAdapter};
 use _core::ir::articulation::{StartStop, SyllabicType};
 use _core::ir::note::{Note, VoiceElement};
 use _core::ir::score::Score;
@@ -17,9 +17,7 @@ fn read(abc: &str) -> Score {
 
 /// Read, write and read again.
 fn again(score: &Score) -> Score {
-    let abc = IrToAbcAdapter::new()
-        .convert_music(&_core::ir::lift::lift_to_music(score))
-        .unwrap();
+    let abc = IrToAbcAdapter::new().convert(score).unwrap();
     read(&abc)
 }
 

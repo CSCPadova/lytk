@@ -6,7 +6,7 @@
 //! metrics. Drum handling is out of scope (the note-array has no drum flag).
 
 use super::note_array::NoteArray;
-use super::piano_roll::{to_piano_roll, PITCH_COUNT};
+use super::piano_roll::PITCH_COUNT;
 
 /// Upper bound on the per-beat / per-measure scratch buffers the beat/groove
 /// metrics allocate. Bounds memory against adversarial length/resolution from a
@@ -89,7 +89,9 @@ fn entropy(probs: &[f64]) -> f64 {
 pub fn pitch_entropy(arr: &NoteArray) -> f64 {
     let mut counter = [0.0f64; PITCH_COUNT];
     for n in &arr.notes {
-        counter[n.pitch as usize] += 1.0;
+        if (n.pitch as usize) < PITCH_COUNT {
+            counter[n.pitch as usize] += 1.0;
+        }
     }
     let total: f64 = counter.iter().sum();
     if total < 1.0 {
@@ -113,53 +115,100 @@ pub fn pitch_class_entropy(arr: &NoteArray) -> f64 {
     entropy(&probs)
 }
 
-/// Number of pitches sounding at each time step, from the binary piano-roll.
-fn pitches_per_step(arr: &NoteArray) -> Vec<u32> {
-    let pr = to_piano_roll(arr, false);
-    (0..pr.num_steps as usize)
-        .map(|step| {
-            pr.data[step * PITCH_COUNT..(step + 1) * PITCH_COUNT]
-                .iter()
-                .filter(|&&c| c != 0)
-                .count() as u32
-        })
-        .collect()
+/// Sweep-line over note onset/offset intervals, counting distinct active
+/// pitches per step in O(N log N) time and O(N) memory (no piano-roll buffer).
+/// Returns `(total_pitch_steps, non_empty_steps, steps_above_threshold, total_steps)`.
+fn polyphony_sweep(arr: &NoteArray, threshold: u32) -> (u64, u64, u64, u64) {
+    let total_steps = arr.length() as u64;
+    if total_steps == 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut events: Vec<(u32, u8, i8)> = Vec::with_capacity(arr.notes.len() * 2);
+    for n in &arr.notes {
+        if (n.pitch as usize) >= PITCH_COUNT {
+            continue;
+        }
+        let start = n.onset;
+        let end = n.onset.saturating_add(n.duration);
+        if end > start {
+            events.push((start, n.pitch, 1));
+            events.push((end, n.pitch, -1));
+        }
+    }
+    events.sort_unstable_by_key(|&(t, _, _)| t);
+
+    let mut counts = [0u32; PITCH_COUNT];
+    let mut active = 0u32;
+    let mut total_pitch_steps = 0u64;
+    let mut non_empty = 0u64;
+    let mut above_threshold = 0u64;
+    let mut prev_t = 0u32;
+    let mut i = 0usize;
+
+    while i < events.len() {
+        let t = events[i].0;
+        if t > prev_t && active > 0 {
+            let dt = (t - prev_t) as u64;
+            non_empty += dt;
+            total_pitch_steps += dt * active as u64;
+            if active > threshold {
+                above_threshold += dt;
+            }
+        }
+        while i < events.len() && events[i].0 == t {
+            let (_, p, delta) = events[i];
+            let slot = &mut counts[p as usize];
+            if delta > 0 {
+                if *slot == 0 {
+                    active += 1;
+                }
+                *slot += 1;
+            } else if *slot > 0 {
+                *slot -= 1;
+                if *slot == 0 {
+                    active -= 1;
+                }
+            }
+            i += 1;
+        }
+        prev_t = t;
+    }
+
+    (total_pitch_steps, non_empty, above_threshold, total_steps)
 }
 
 /// Average number of pitches sounding at steps where at least one is on
 /// (`NaN` if no notes).
 pub fn polyphony(arr: &NoteArray) -> f64 {
-    let per_step = pitches_per_step(arr);
-    let denominator = per_step.iter().filter(|&&c| c > 0).count();
-    if denominator < 1 {
+    let (total_pitch_steps, non_empty, _, _) = polyphony_sweep(arr, 0);
+    if non_empty < 1 {
         return f64::NAN;
     }
-    let total: u32 = per_step.iter().sum();
-    total as f64 / denominator as f64
+    total_pitch_steps as f64 / non_empty as f64
 }
 
 /// Ratio of time steps where more than `threshold` pitches sound (`NaN` if the
 /// piece has zero length).
 pub fn polyphony_rate(arr: &NoteArray, threshold: u32) -> f64 {
-    let per_step = pitches_per_step(arr);
-    if per_step.is_empty() {
+    let (_, _, above, total) = polyphony_sweep(arr, threshold);
+    if total < 1 {
         return f64::NAN;
     }
-    let n = per_step.iter().filter(|&&c| c > threshold).count();
-    n as f64 / per_step.len() as f64
+    above as f64 / total as f64
 }
 
-/// Ratio of empty beats (beat = `resolution` steps); `NaN` if length is zero.
-/// A note marks every beat it touches, inclusive of the beat its end lands on
-/// (matching muspy).
+/// Ratio of empty beats (beat = `resolution` steps); `NaN` if length is zero
+/// or exceeds `MAX_METRIC_SLOTS`.
 pub fn empty_beat_rate(arr: &NoteArray) -> f64 {
     let length = arr.length();
     if length < 1 {
         return f64::NAN;
     }
     let res = arr.resolution.max(1) as u32;
-    // Bound the allocation against adversarial lengths from a user note array.
-    let n_beats = ((length / res + 1) as usize).min(MAX_METRIC_SLOTS);
+    let n_beats = (length / res + 1) as usize;
+    if n_beats > MAX_METRIC_SLOTS {
+        return f64::NAN;
+    }
     let mut is_empty = vec![true; n_beats];
     let mut count = 0usize;
     for note in &arr.notes {

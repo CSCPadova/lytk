@@ -18,8 +18,8 @@ use num::rational::Ratio;
 
 use super::{AdapterError, Result, ToIrAdapter};
 use crate::ir::duration::Duration;
-use crate::ir::music::ContextType;
 use crate::ir::note::*;
+use crate::ir::score::ContextType;
 use crate::ir::score::*;
 use crate::ir::voice::Voice;
 
@@ -97,12 +97,9 @@ fn mxl_rootfile_name<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Str
             }
         }
     }
-    let names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
-        .collect();
-    names
-        .into_iter()
+    zip.file_names()
         .find(|n| !n.starts_with("META-INF/") && (n.ends_with(".xml") || n.ends_with(".musicxml")))
+        .map(str::to_string)
         .ok_or_else(|| AdapterError::Parse("MXL archive has no MusicXML part".into()))
 }
 
@@ -204,22 +201,115 @@ fn beaming_decided(score: &mut Score) {
     }
 }
 
-/// Every string of a score read from text with [`super::XML_STAND_INS`]
-/// in it, the stand-ins turned back into what they stand for.
-fn restore_score_text(score: Score) -> Score {
-    fn walk(v: &mut serde_json::Value) {
-        match v {
-            serde_json::Value::String(s) => *s = super::restore_xml_text(s),
-            serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
-            serde_json::Value::Object(o) => o.values_mut().for_each(walk),
-            _ => {}
+/// Restore [`super::XML_STAND_INS`] in every text field of `score` in place
+/// without round-tripping through `serde_json::Value`.
+fn restore_score_text(mut score: Score) -> Score {
+    let fix = |s: &mut String| {
+        if s.contains(|c| super::XML_STAND_INS.iter().any(|(_, st)| *st == c)) {
+            *s = super::restore_xml_text(s);
+        }
+    };
+    let fix_opt = |o: &mut Option<String>| {
+        if let Some(s) = o {
+            fix(s);
+        }
+    };
+    let m = &mut score.metadata;
+    fix_opt(&mut m.title);
+    fix_opt(&mut m.subtitle);
+    fix_opt(&mut m.composer);
+    fix_opt(&mut m.arranger);
+    fix_opt(&mut m.lyricist);
+    for (k, v) in &mut m.rights {
+        fix(k);
+        fix(v);
+    }
+    let old_extra = std::mem::take(&mut m.extra);
+    for (mut k, mut v) in old_extra {
+        fix(&mut k);
+        fix(&mut v);
+        m.extra.insert(k, v);
+    }
+    fn fix_children(children: &mut [ScoreChild], fix: &impl Fn(&mut String)) {
+        for child in children {
+            match child {
+                ScoreChild::PartGroup(pg) => {
+                    fix(&mut pg.name);
+                    fix_children(&mut pg.children, fix);
+                }
+                ScoreChild::Part(p) => {
+                    fix(&mut p.name);
+                    fix(&mut p.abbreviation);
+                    fix(&mut p.part_id);
+                    fix(&mut p.midi_instrument);
+                    for meas in &mut p.measures {
+                        if let Some(lbl) = &mut meas.number_label {
+                            fix(lbl);
+                        }
+                        for d in &mut meas.directions {
+                            if let Some(t) = &mut d.text {
+                                fix(&mut t.text);
+                            }
+                            if let Some(r) = &mut d.rehearsal {
+                                fix(&mut r.text);
+                            }
+                            if let Some(tp) = &mut d.tempo {
+                                if let Some(s) = &mut tp.text {
+                                    fix(s);
+                                }
+                            }
+                            if let Some(s) = &mut d.da_capo {
+                                fix(s);
+                            }
+                            if let Some(s) = &mut d.dal_segno {
+                                fix(s);
+                            }
+                            if let Some(ic) = &mut d.instrument_change {
+                                fix(&mut ic.instrument_id);
+                                if let Some(s) = &mut ic.instrument_name {
+                                    fix(s);
+                                }
+                            }
+                        }
+                        for h in &mut meas.harmonies {
+                            if let Some(s) = &mut h.function {
+                                fix(s);
+                            }
+                        }
+                        for v in &mut meas.voices {
+                            for e in &mut v.elements {
+                                match e {
+                                    VoiceElement::Rest(r) => {
+                                        for td in &mut r.text_directions {
+                                            fix(&mut td.text);
+                                        }
+                                    }
+                                    _ => {
+                                        for n in e.notes_mut() {
+                                            for l in &mut n.lyrics {
+                                                fix(&mut l.text);
+                                                if let Some(nm) = &mut l.name {
+                                                    fix(nm);
+                                                }
+                                            }
+                                            for t in &mut n.technicals {
+                                                fix(&mut t.value);
+                                            }
+                                            for td in &mut n.text_directions {
+                                                fix(&mut td.text);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    let Ok(mut v) = serde_json::to_value(&score) else {
-        return score;
-    };
-    walk(&mut v);
-    serde_json::from_value(v).unwrap_or(score)
+    fix_children(&mut score.children, &fix);
+    score
 }
 
 impl ToIrAdapter for MxmlToIrAdapter {
@@ -230,18 +320,6 @@ impl ToIrAdapter for MxmlToIrAdapter {
 
     fn convert_str(&self, text: &str) -> Result<Score> {
         read_partwise_bytes(text.as_bytes().to_vec())
-    }
-}
-
-impl super::ToMusicAdapter for MxmlToIrAdapter {
-    fn convert_file_to_music(&self, path: &Path) -> Result<crate::ir::music::MusicDocument> {
-        let score = self.convert_file(path)?;
-        Ok(crate::ir::lift::lift_to_music(&score))
-    }
-
-    fn convert_str_to_music(&self, text: &str) -> Result<crate::ir::music::MusicDocument> {
-        let score = self.convert_str(text)?;
-        Ok(crate::ir::lift::lift_to_music(&score))
     }
 }
 
@@ -272,11 +350,14 @@ fn convert_mxml_score(score: &mxml::ScorePartwise) -> Result<Score> {
         children: Vec::new(),
     };
 
-    // Parse part-list for part info and part groups.
+    // Parse part-list preserving document order and matching nested part-groups by number.
+    enum ListNode {
+        Part(String),
+        Group(PartGroup, Vec<ListNode>),
+    }
     let mut part_info: HashMap<String, PartInfo> = HashMap::new();
-    let mut part_order: Vec<String> = Vec::new();
-    let mut completed_groups: Vec<(PartGroup, Vec<String>)> = Vec::new();
-    let mut active_groups: Vec<(PartGroup, Vec<String>)> = Vec::new();
+    let mut top_nodes: Vec<ListNode> = Vec::new();
+    let mut open_groups: Vec<(PartGroup, Vec<ListNode>)> = Vec::new();
 
     for item in &score.content.part_list.content.content {
         match item {
@@ -284,26 +365,37 @@ fn convert_mxml_score(score: &mxml::ScorePartwise) -> Result<Score> {
                 let info = parse_score_part(sp);
                 let id = info.id.clone();
                 part_info.insert(id.clone(), info);
-                part_order.push(id.clone());
-                for (_, parts) in &mut active_groups {
-                    parts.push(id.clone());
-                }
+                let target = open_groups
+                    .last_mut()
+                    .map_or(&mut top_nodes, |(_, children)| children);
+                target.push(ListNode::Part(id));
             }
             mxml::PartListElement::PartGroup(pg) => {
                 use musicxml::datatypes::StartStop;
                 match pg.attributes.r#type {
                     StartStop::Start => {
-                        let group = parse_part_group(pg);
-                        active_groups.push((group, Vec::new()));
+                        open_groups.push((parse_part_group(pg), Vec::new()));
                     }
                     StartStop::Stop => {
-                        if let Some(completed) = active_groups.pop() {
-                            completed_groups.push(completed);
+                        let stop_num: Option<u8> =
+                            pg.attributes.number.as_ref().and_then(|n| n.0.parse().ok());
+                        let pos = stop_num
+                            .and_then(|n| open_groups.iter().rposition(|(g, _)| g.number == n))
+                            .or_else(|| open_groups.len().checked_sub(1));
+                        if let Some(idx) = pos {
+                            let (group, children) = open_groups.remove(idx);
+                            let target = open_groups.last_mut().map_or(&mut top_nodes, |(_, c)| c);
+                            target.push(ListNode::Group(group, children));
                         }
                     }
                 }
             }
         }
+    }
+    // Close any unclosed part-groups gracefully.
+    while let Some((group, children)) = open_groups.pop() {
+        let target = open_groups.last_mut().map_or(&mut top_nodes, |(_, c)| c);
+        target.push(ListNode::Group(group, children));
     }
 
     // Parse each <part> element.
@@ -333,32 +425,30 @@ fn convert_mxml_score(score: &mxml::ScorePartwise) -> Result<Score> {
         parsed_parts.insert(resolved_id, part);
     }
 
-    // Build the score tree: group parts into PartGroups where declared.
-    let grouped_ids: std::collections::HashSet<String> = completed_groups
-        .iter()
-        .flat_map(|(_, ids)| ids.iter().cloned())
-        .collect();
-
-    for (group, member_ids) in &completed_groups {
-        let mut pg = group.clone();
-        for id in member_ids {
-            if let Some(part) = parsed_parts.remove(id) {
-                pg.children.push(ScoreChild::Part(part));
+    // Materialize score children in original <part-list> document order.
+    fn build_children(
+        nodes: Vec<ListNode>,
+        parsed_parts: &mut HashMap<String, crate::ir::part::Part>,
+    ) -> Vec<ScoreChild> {
+        let mut out = Vec::new();
+        for node in nodes {
+            match node {
+                ListNode::Part(id) => {
+                    if let Some(part) = parsed_parts.remove(&id) {
+                        out.push(ScoreChild::Part(part));
+                    }
+                }
+                ListNode::Group(mut pg, children) => {
+                    pg.children = build_children(children, parsed_parts);
+                    if !pg.children.is_empty() {
+                        out.push(ScoreChild::PartGroup(pg));
+                    }
+                }
             }
         }
-        if !pg.children.is_empty() {
-            ir_score.children.push(ScoreChild::PartGroup(pg));
-        }
+        out
     }
-
-    // Add ungrouped parts in original order.
-    for id in &part_order {
-        if !grouped_ids.contains(id) {
-            if let Some(part) = parsed_parts.remove(id) {
-                ir_score.children.push(ScoreChild::Part(part));
-            }
-        }
-    }
+    ir_score.children = build_children(top_nodes, &mut parsed_parts);
 
     // Orphan parts (an id missing from <part-list>, or no id at all) are still
     // real music — keep them, in document order, instead of dropping them.
@@ -550,6 +640,9 @@ fn parse_defaults(score: &mxml::ScorePartwise) -> Option<PageLayout> {
     let scaling = defaults.content.scaling.as_ref()?;
     let mm: f64 = scaling.content.millimeters.content.0;
     let tenths_val: f64 = scaling.content.tenths.content.0;
+    if !mm.is_finite() || !tenths_val.is_finite() || mm <= 0.0 || tenths_val <= 0.0 {
+        return None;
+    }
 
     let scale = mm / tenths_val;
     let to_cm = |val: f64| val * scale / 10.0;

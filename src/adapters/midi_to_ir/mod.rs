@@ -28,7 +28,7 @@ mod beats;
 mod quantize;
 mod voices;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
 use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
@@ -39,9 +39,8 @@ use crate::ir::articulation::{DynamicType, Placement};
 use crate::ir::direction::{Direction, PedalEvent, TempoDirection, TextDirection};
 use crate::ir::duration::Frac;
 use crate::ir::measure::{Clef, ClefSign, KeyMode, KeySignature, TimeSignature};
-use crate::ir::music::MusicDocument;
 use crate::ir::part::Part;
-use crate::ir::pitch::{respell, Alter, Pitch, PitchStep};
+use crate::ir::pitch::{respell, Pitch};
 use crate::ir::score::{Score, ScoreChild, ScoreMetadata};
 use crate::ir::timeline::{split_tied, Event, Grid, Timeline};
 
@@ -137,19 +136,6 @@ impl ToIrAdapter for MidiToIrAdapter {
     }
 }
 
-impl super::ToMusicAdapter for MidiToIrAdapter {
-    fn convert_file_to_music(&self, path: &Path) -> Result<MusicDocument> {
-        let score = self.convert_file(path)?;
-        Ok(crate::ir::lift::lift_to_music(&score))
-    }
-
-    fn convert_str_to_music(&self, _text: &str) -> Result<MusicDocument> {
-        Err(AdapterError::Unsupported(
-            "MIDI is binary; use convert_file_to_music()".into(),
-        ))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Track events
 // ---------------------------------------------------------------------------
@@ -195,12 +181,11 @@ fn collect_track_events(events: &[midly::TrackEvent<'_>]) -> (Vec<RawNote>, Trac
     let mut meta = TrackMeta::default();
     // Open notes per (key, channel), oldest first: overlapping unisons are
     // real (two voices on one key), and FIFO pairing closes the oldest.
-    let mut pending: BTreeMap<(u8, u8), Vec<(u64, u8)>> = BTreeMap::new();
+    let mut pending: BTreeMap<(u8, u8), VecDeque<(u64, u8)>> = BTreeMap::new();
     let mut tick: u64 = 0;
-    let mut close = |pending: &mut BTreeMap<(u8, u8), Vec<(u64, u8)>>, k, ch, tick| {
+    let mut close = |pending: &mut BTreeMap<(u8, u8), VecDeque<(u64, u8)>>, k, ch, tick| {
         if let Some(open) = pending.get_mut(&(k, ch)) {
-            if !open.is_empty() {
-                let (start, velocity) = open.remove(0);
+            if let Some((start, velocity)) = open.pop_front() {
                 notes.push(RawNote {
                     start_tick: start,
                     end_tick: tick,
@@ -221,7 +206,7 @@ fn collect_track_events(events: &[midly::TrackEvent<'_>]) -> (Vec<RawNote>, Trac
                         pending
                             .entry((key.as_int(), ch))
                             .or_default()
-                            .push((tick, vel.as_int()));
+                            .push_back((tick, vel.as_int()));
                     }
                     MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
                         close(&mut pending, key.as_int(), ch, tick);
@@ -269,6 +254,20 @@ fn collect_track_events(events: &[midly::TrackEvent<'_>]) -> (Vec<RawNote>, Trac
                 _ => {}
             },
             _ => {}
+        }
+    }
+    // Drain any unclosed NoteOn events at EOF rather than dropping them.
+    for ((k, ch), open) in pending {
+        for (start, velocity) in open {
+            if tick > start {
+                notes.push(RawNote {
+                    start_tick: start,
+                    end_tick: tick,
+                    midi_key: k,
+                    velocity,
+                    channel: ch,
+                });
+            }
         }
     }
     (notes, meta)
@@ -994,7 +993,7 @@ fn read(
         .map(|(p, k)| (*p, k.fifths as i32))
         .collect();
     let spell =
-        |key: u8, p: Frac| respell(midi_key_to_pitch(key, true), at(&fifths, p).unwrap_or(0));
+        |key: u8, p: Frac| respell(Pitch::from_midi(key, true), at(&fifths, p).unwrap_or(0));
 
     // Exported notation or a performance: most onsets exactly on a grid.
     let probe = Quantizer::new(&bars, whole, true);
@@ -1143,23 +1142,21 @@ fn read(
                     }
                 }
                 // A syllable after one ending in `-` continues its word
-                // (marked for `voices::syllable`).
-                let sung: Vec<(u64, String)> = st
-                    .lyrics
-                    .iter()
-                    .scan(false, |continues, (tick, text)| {
-                        let marked = if *continues {
-                            format!("{}{text}", voices::CONTINUES)
-                        } else {
-                            text.clone()
-                        };
-                        *continues = text.ends_with('-');
-                        Some((*tick, marked))
-                    })
-                    .collect();
+                // (marked for `voices::syllable`). Index by tick for O(1) lookup.
+                let mut sung: HashMap<u64, String> = HashMap::with_capacity(st.lyrics.len());
+                let mut continues = false;
+                for (tick, text) in &st.lyrics {
+                    let marked = if continues {
+                        format!("{}{text}", voices::CONTINUES)
+                    } else {
+                        text.clone()
+                    };
+                    continues = text.ends_with('-');
+                    sung.entry(*tick).or_insert(marked);
+                }
                 let lyric = |tick: u64, key: u8| {
                     (top.get(&tick) == Some(&key))
-                        .then(|| sung.iter().find(|l| l.0 == tick).map(|l| l.1.clone()))
+                        .then(|| sung.get(&tick).cloned())
                         .flatten()
                 };
                 separate(
@@ -1327,28 +1324,9 @@ fn read(
 // ---------------------------------------------------------------------------
 
 /// Convert a MIDI key number (0–127) to an IR [`Pitch`], with sharps or flats.
-pub(super) fn midi_key_to_pitch(midi_key: u8, use_sharps: bool) -> Pitch {
-    let octave = (midi_key as i32 / 12) - 1;
-    let (step, alter) = match (midi_key % 12, use_sharps) {
-        (0, _) => (PitchStep::C, 0),
-        (1, true) => (PitchStep::C, 1),
-        (1, false) => (PitchStep::D, -1),
-        (2, _) => (PitchStep::D, 0),
-        (3, true) => (PitchStep::D, 1),
-        (3, false) => (PitchStep::E, -1),
-        (4, _) => (PitchStep::E, 0),
-        (5, _) => (PitchStep::F, 0),
-        (6, true) => (PitchStep::F, 1),
-        (6, false) => (PitchStep::G, -1),
-        (7, _) => (PitchStep::G, 0),
-        (8, true) => (PitchStep::G, 1),
-        (8, false) => (PitchStep::A, -1),
-        (9, _) => (PitchStep::A, 0),
-        (10, true) => (PitchStep::A, 1),
-        (10, false) => (PitchStep::B, -1),
-        _ => (PitchStep::B, 0),
-    };
-    Pitch::with_alter(step, Alter::from_integer(alter), octave)
+#[cfg(test)]
+fn midi_key_to_pitch(midi_key: u8, use_sharps: bool) -> Pitch {
+    Pitch::from_midi(midi_key, use_sharps)
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,6 +1338,7 @@ mod tests {
     use super::*;
     use crate::ir::articulation::StartStop;
     use crate::ir::note::{Note, VoiceElement};
+    use crate::ir::pitch::{Alter, PitchStep};
 
     /// A format-1 file at 480 a quarter from each track's `(tick, event
     /// bytes)`; the first track is the conductor.

@@ -48,11 +48,17 @@ pub(super) struct LyricJob {
     pub(super) tokens: Vec<LyricToken>,
 }
 
-/// Most tokens one `\repeat unfold` may make.
+/// Most tokens one lyric block (including repeats and variables) may expand to.
 const MAX_UNFOLDED: usize = 100_000;
 
 /// The tokens of a lyric block (`{ … }`).
 pub(super) fn parse_lyric_block(state: &WalkState, block: Node) -> Vec<LyricToken> {
+    let mut out = Vec::new();
+    parse_lyric_block_into(state, block, &mut out);
+    out
+}
+
+fn parse_lyric_block_into(state: &WalkState, block: Node, out: &mut Vec<LyricToken>) {
     // `go. on` parses as a property (`Staff.x`): its tokens are words.
     fn flatten<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
         if node.kind() == "property_expression" {
@@ -69,29 +75,42 @@ pub(super) fn parse_lyric_block(state: &WalkState, block: Node) -> Vec<LyricToke
     for child in block.children(&mut cursor) {
         flatten(child, &mut children);
     }
-    let mut out = Vec::new();
     let mut hyphen = false;
     let mut i = 0;
-    while i < children.len() {
+    while i < children.len() && out.len() < MAX_UNFOLDED {
         let node = children[i];
         match node.kind() {
             "{" | "}" | "comment" | "embedded_scheme" => i += 1,
-            // A quoted syllable is taken as written.
+            // A quoted syllable is taken as written, with optional attached duration (`"la"4.`).
             "string" => {
-                syllable(
-                    &mut out,
-                    &mut hyphen,
-                    extract_string_value(state, node),
-                    false,
-                );
+                syllable(out, &mut hyphen, extract_string_value(state, node), false);
+                let mut end = node.end_byte();
                 i += 1;
+                if let Some(n) = children
+                    .get(i)
+                    .filter(|n| n.start_byte() == end && n.kind() == "unsigned_integer")
+                {
+                    let dur_start = n.start_byte();
+                    end = n.end_byte();
+                    i += 1;
+                    while let Some(d) = children
+                        .get(i)
+                        .filter(|d| d.start_byte() == end && state.text(**d) == ".")
+                    {
+                        end = d.end_byte();
+                        i += 1;
+                    }
+                    if let Some(LyricToken::Syllable(_, l)) = out.last_mut() {
+                        *l = length(&state.source[dur_start..end]);
+                    }
+                }
             }
             "expression_block" => {
-                out.extend(parse_lyric_block(state, node));
+                parse_lyric_block_into(state, node, out);
                 i += 1;
             }
             "assignment_lhs" => i = skip_assignment(state, &children, i).0,
-            "escaped_word" => i = command(state, &children, i, &mut out),
+            "escaped_word" => i = command(state, &children, i, out),
             _ => {
                 // A word: the tokens written together (`don't` is three).
                 let (start, mut end) = (node.start_byte(), node.end_byte());
@@ -103,11 +122,10 @@ pub(super) fn parse_lyric_block(state: &WalkState, block: Node) -> Vec<LyricToke
                     end = n.end_byte();
                     i += 1;
                 }
-                word(&mut out, &mut hyphen, &state.source[start..end]);
+                word(out, &mut hyphen, &state.source[start..end]);
             }
         }
     }
-    out
 }
 
 fn is_word_part(n: &Node) -> bool {
@@ -269,13 +287,15 @@ fn command(state: &WalkState, children: &[Node], i: usize, out: &mut Vec<LyricTo
             i += 1;
             if let Some(block) = children.get(i).filter(|n| n.kind() == "expression_block") {
                 let body = parse_lyric_block(state, *block);
+                let remaining = MAX_UNFOLDED.saturating_sub(out.len());
                 let times = if unfold {
-                    times.min(MAX_UNFOLDED / body.len().max(1))
+                    times.min(remaining / body.len().max(1))
                 } else {
                     1
                 };
                 for _ in 0..times {
-                    out.extend(body.iter().cloned());
+                    let take = MAX_UNFOLDED.saturating_sub(out.len());
+                    out.extend(body.iter().take(take).cloned());
                 }
                 i += 1;
             }
@@ -305,7 +325,8 @@ fn command(state: &WalkState, children: &[Node], i: usize, out: &mut Vec<LyricTo
         "\\markup" | "\\markuplist" => i = skip_markup(state, children, i),
         word => {
             if let Some(tokens) = state.lyric_definitions.get(word.trim_start_matches('\\')) {
-                out.extend(tokens.iter().cloned());
+                let take = MAX_UNFOLDED.saturating_sub(out.len());
+                out.extend(tokens.iter().take(take).cloned());
             }
         }
     }
@@ -530,28 +551,34 @@ fn sing_shadow(
 ) {
     let elements: Vec<&VoiceElement> = shadow.iter().map(|(_, e)| e).collect();
     let sung = assign(&elements, verse, tokens);
-    let at = onsets(score);
+    // Index non-grace note coordinates by onset once: O(N + S) instead of O(S * N).
+    let mut by_onset: HashMap<Frac, Vec<(usize, usize, usize, usize)>> = HashMap::new();
+    {
+        let parts = score.parts();
+        for (on, pi, mi, vi, ei) in onsets(score) {
+            if parts[pi].measures[mi].voices[vi].elements[ei]
+                .notes()
+                .first()
+                .is_some_and(|n| !n.is_grace)
+            {
+                by_onset.entry(on).or_default().push((pi, mi, vi, ei));
+            }
+        }
+    }
     let mut parts = score.parts_mut();
     for (k, s) in sung {
         let (on, e) = &shadow[k];
+        let Some(starting) = by_onset.get(on) else {
+            continue;
+        };
         let pitches: Vec<_> = e.notes().iter().map(|n| n.pitch.midi_number()).collect();
-        let starting: Vec<_> = at
-            .iter()
-            .filter(|c| c.0 == *on)
-            .filter(|&&(_, pi, mi, vi, ei)| {
-                parts[pi].measures[mi].voices[vi].elements[ei]
-                    .notes()
-                    .first()
-                    .is_some_and(|n| !n.is_grace)
-            })
-            .collect();
-        let same_pitch = starting.iter().find(|&&&(_, pi, mi, vi, ei)| {
+        let same_pitch = starting.iter().find(|&&(pi, mi, vi, ei)| {
             parts[pi].measures[mi].voices[vi].elements[ei]
                 .notes()
                 .iter()
                 .any(|n| pitches.contains(&n.pitch.midi_number()))
         });
-        if let Some(&&(_, pi, mi, vi, ei)) = same_pitch.or(starting.first()) {
+        if let Some(&(pi, mi, vi, ei)) = same_pitch.or_else(|| starting.first()) {
             parts[pi].measures[mi].voices[vi].elements[ei].notes_mut()[0]
                 .lyrics
                 .push(s);

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::duration::Frac;
-use super::note::{Note, VoiceElement};
+use super::note::VoiceElement;
 use super::score::Score;
 use super::Part;
 
@@ -34,30 +34,8 @@ pub struct ScoreInfo {
     pub grace_note_count: usize,
 }
 
-fn notes(element: &VoiceElement) -> &[Note] {
-    match element {
-        VoiceElement::Note(n) => std::slice::from_ref(n.as_ref()),
-        VoiceElement::Chord(c) => &c.notes,
-        VoiceElement::Rest(_) => &[],
-    }
-}
-
 fn part_length(part: &Part) -> Frac {
-    part.measures
-        .iter()
-        .map(|m| {
-            m.voices
-                .iter()
-                .map(|v| {
-                    v.elements
-                        .iter()
-                        .map(VoiceElement::metric_duration)
-                        .sum::<Frac>()
-                })
-                .max()
-                .unwrap_or_default()
-        })
-        .sum()
+    part.measures.iter().map(|m| m.content_length()).sum()
 }
 
 /// The counts of `score`.
@@ -85,7 +63,7 @@ pub fn score_info(score: &Score) -> ScoreInfo {
             info.chord_symbol_count += measure.harmonies.len();
             for voice in &measure.voices {
                 voices.insert(voice.number);
-                for note in voice.elements.iter().flat_map(notes) {
+                for note in voice.elements.iter().flat_map(VoiceElement::notes) {
                     part_notes += 1;
                     info.lyric_count += note.lyrics.len();
                     info.grace_note_count += usize::from(note.is_grace);

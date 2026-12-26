@@ -133,8 +133,7 @@ fn kern_reads_back_to_back_repeats() {
 /// Sounding (onset, pitch) pairs of a score: what a transposing
 /// instrument plays.
 fn sounding(score: &Score) -> Vec<(u32, u8)> {
-    let doc = _core::ir::lift::lift_to_music(score);
-    let mut v: Vec<(u32, u8)> = _core::representations::to_note_array(&doc, 480)
+    let mut v: Vec<(u32, u8)> = _core::representations::to_note_array(score, 480)
         .notes
         .iter()
         .map(|n| (n.onset, n.pitch))
@@ -147,7 +146,6 @@ fn sounding(score: &Score) -> Vec<(u32, u8)> {
 fn transposing_instruments_sound_the_same_through_abc_and_kern() {
     use _core::adapters::abc_to_ir::AbcToIrAdapter;
     use _core::adapters::ir_to_abc::IrToAbcAdapter;
-    use _core::adapters::FromMusicAdapter;
     for name in [
         "72a-TransposingInstruments",
         "72c-TransposingInstruments-Change",
@@ -160,9 +158,7 @@ fn transposing_instruments_sound_the_same_through_abc_and_kern() {
         assert!(kern.contains("*ITrd"), "{name}: {kern}");
         let back = HumdrumToIrAdapter::new().convert_str(&kern).unwrap();
         assert_eq!(sounding(&back), sounding(&score), "{name} through kern");
-        let abc = IrToAbcAdapter::new()
-            .convert_music(&_core::ir::lift::lift_to_music(&score))
-            .unwrap();
+        let abc = IrToAbcAdapter::new().convert(&score).unwrap();
         assert!(abc.contains("transpose="), "{name}: {abc}");
         let back = AbcToIrAdapter::new().convert_str(&abc).unwrap();
         assert_eq!(sounding(&back), sounding(&score), "{name} through ABC");

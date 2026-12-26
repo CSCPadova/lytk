@@ -12,15 +12,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::ir::articulation::StartStop;
-use crate::ir::direction::{Barline, RepeatDirection};
+use crate::ir::direction::{Barline, BarlineType, RepeatDirection};
 use crate::ir::duration::{Duration, Frac};
-use crate::ir::measure::{Clef, ClefSign, KeySignature, TimeSignature};
+use crate::ir::measure::{Clef, ClefSign, KeyMode, KeySignature, TimeSignature};
 use crate::ir::note::{Note, VoiceElement};
 use crate::ir::pitch::Pitch;
 use crate::ir::score::Score;
 use crate::ir::Part;
 
-use super::{FromIrAdapter, FromMusicAdapter, Result};
+use super::{FromIrAdapter, Result};
 
 /// Adapter that writes Humdrum `**kern`.
 #[derive(Default)]
@@ -43,18 +43,6 @@ impl FromIrAdapter for IrToHumdrumAdapter {
 
     fn write(&self, score: &Score, path: &Path) -> Result<()> {
         std::fs::write(path, self.convert(score)?)?;
-        Ok(())
-    }
-}
-
-impl FromMusicAdapter for IrToHumdrumAdapter {
-    fn convert_music(&self, doc: &crate::ir::music::MusicDocument) -> Result<String> {
-        let score = crate::ir::lower::lower_to_score(doc);
-        self.convert(&score)
-    }
-
-    fn write_music(&self, doc: &crate::ir::music::MusicDocument, path: &Path) -> Result<()> {
-        std::fs::write(path, self.convert_music(doc)?)?;
         Ok(())
     }
 }
@@ -101,6 +89,10 @@ impl SpineSrc<'_> {
     }
 }
 
+fn sanitize_kern_field(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
 fn emit_kern(score: &Score) -> String {
     // Spine per (part, voice), reversed so the top part is rightmost.
     let mut spines: Vec<SpineSrc> = Vec::new();
@@ -124,10 +116,10 @@ fn emit_kern(score: &Score) -> String {
 
     let mut out = String::new();
     if let Some(c) = &score.metadata.composer {
-        out.push_str(&format!("!!!COM: {c}\n"));
+        out.push_str(&format!("!!!COM: {}\n", sanitize_kern_field(c)));
     }
     if let Some(t) = &score.metadata.title {
-        out.push_str(&format!("!!!OTL: {t}\n"));
+        out.push_str(&format!("!!!OTL: {}\n", sanitize_kern_field(t)));
     }
 
     // Each spine's verses: a `**text` spine each, right of its kern spine.
@@ -187,16 +179,41 @@ fn emit_kern(score: &Score) -> String {
                     if s.part.name.is_empty() {
                         "*".to_string()
                     } else {
-                        format!("*I\"{}", s.part.name)
+                        format!("*I\"{}", sanitize_kern_field(&s.part.name))
                     }
                 })
                 .collect(),
         ));
     }
 
-    // Clef, key, meter and transposition of the first bar.
+    // Clef, key, meter, tempo and transposition of the first bar.
     for r in interpretation_rows(&spines, 0) {
         out.push_str(&interp(r));
+    }
+    // Opening forward repeat on bar 1, if any part opens with `|:`.
+    if spines.iter().any(|s| {
+        s.part
+            .measures
+            .first()
+            .and_then(|m| m.left_barline.as_ref())
+            .is_some_and(|b| b.repeat_direction == Some(RepeatDirection::Forward))
+    }) {
+        out.push_str(&row(spines
+            .iter()
+            .map(|s| {
+                let fwd = s
+                    .part
+                    .measures
+                    .first()
+                    .and_then(|m| m.left_barline.as_ref())
+                    .is_some_and(|b| b.repeat_direction == Some(RepeatDirection::Forward));
+                if fwd {
+                    "=1!|:".to_string()
+                } else {
+                    "=1".to_string()
+                }
+            })
+            .collect()));
     }
 
     // Measures: aligned time slices with `.` padding.
@@ -323,9 +340,10 @@ fn emit_kern(score: &Score) -> String {
 }
 
 /// The interpretation rows for what measure `mi` sets, one row per kind
-/// (clef, key, meter, transposition), `*` in the spines it doesn't touch.
+/// (clef, key, tonic/mode for minor, meter, tempo, transposition), `*` in the
+/// spines it doesn't touch.
 fn interpretation_rows(spines: &[SpineSrc], mi: usize) -> Vec<Vec<String>> {
-    (0..4)
+    (0..6)
         .map(|kind| {
             spines
                 .iter()
@@ -345,7 +363,7 @@ fn interpretation_rows(spines: &[SpineSrc], mi: usize) -> Vec<Vec<String>> {
 /// A syllable in a `**text` spine: `Hal-`, `-le-`, `-lu`, `jah`.
 fn text_token(l: &crate::ir::articulation::LyricSyllable) -> String {
     use crate::ir::articulation::SyllabicType;
-    let text = l.text.replace(['\t', '\n'], " ");
+    let text = l.text.replace(['\t', '\r', '\n'], " ");
     match l.syllabic {
         SyllabicType::Single => text,
         SyllabicType::Begin => format!("{text}-"),
@@ -354,17 +372,38 @@ fn text_token(l: &crate::ir::articulation::LyricSyllable) -> String {
     }
 }
 
-/// What measure `mi` sets for a spine: its clef (0), key (1), meter (2) or
-/// transposition (3), as a kern interpretation.
+/// What measure `mi` sets for a spine: its clef (0), key (1), minor tonic (2),
+/// meter (3), tempo (4), or transposition (5), as a kern interpretation.
 fn interpretation(s: &SpineSrc, mi: usize, kind: usize) -> Option<String> {
-    let a = s.part.measures.get(mi)?.attributes.as_ref()?;
+    let m = s.part.measures.get(mi)?;
+    if kind == 4 {
+        let bpm = m
+            .directions
+            .iter()
+            .filter_map(|d| d.tempo.as_ref()?.per_minute)
+            .find(|&b| b.is_finite() && b > 0.0)?;
+        return Some(format!("*MM{}", bpm.round().max(1.0) as u32));
+    }
+    let a = m.attributes.as_ref()?;
     match kind {
         0 => a
             .clefs
             .get(&s.staff())
             .map(|c| format!("*clef{}", clef_str(c))),
         1 => a.key.map(|k| format!("*k[{}]", key_str(&k))),
-        2 => a.time.as_ref().map(time_str),
+        2 => a
+            .key
+            .filter(|k| matches!(k.mode, KeyMode::Minor | KeyMode::Aeolian))
+            .map(|k| {
+                let (step, alter) = k.tonic();
+                let acc = match alter {
+                    1 => "#",
+                    -1 => "-",
+                    _ => "",
+                };
+                format!("*{}{acc}:", step.name().to_ascii_lowercase())
+            }),
+        3 => a.time.as_ref().map(time_str),
         // A transposing instrument: `*ITrd-1c-2` (B♭) sounds a major second
         // below what is written.
         _ => a.transpose.map(|t| {
@@ -374,8 +413,8 @@ fn interpretation(s: &SpineSrc, mi: usize, kind: usize) -> Option<String> {
     }
 }
 
-/// The repeat signs of the bar line after measure `mi`: `:|!` ends a repeat
-/// there, `!|:` starts one in the next measure.
+/// The repeat or double-bar signs of the bar line after measure `mi`: `:|!`
+/// ends a repeat there, `!|:` starts one in the next measure, `||` is double.
 fn repeat_str(part: &Part, mi: usize) -> &'static str {
     let has = |b: Option<&Option<Barline>>, dir| {
         b.and_then(Option::as_ref)
@@ -396,7 +435,18 @@ fn repeat_str(part: &Part, mi: usize) -> &'static str {
         (true, true) => ":|!|:",
         (true, false) => ":|!",
         (false, true) => "!|:",
-        (false, false) => "",
+        (false, false) => {
+            let is_double = part
+                .measures
+                .get(mi)
+                .and_then(|m| m.right_barline.as_ref())
+                .is_some_and(|b| b.style == BarlineType::Double);
+            if is_double {
+                "||"
+            } else {
+                ""
+            }
+        }
     }
 }
 
@@ -415,7 +465,7 @@ fn element_token(elem: &VoiceElement) -> (Option<String>, Frac) {
         }
         VoiceElement::Chord(chord) => {
             let toks: Vec<String> = chord.notes.iter().map(note_token).collect();
-            (Some(toks.join(" ")), chord.duration.actual_duration())
+            (Some(toks.join(" ")), elem.metric_duration())
         }
         VoiceElement::Rest(rest) => {
             if rest.is_spacer {
@@ -503,9 +553,13 @@ fn note_token(note: &Note) -> String {
 fn recip_str(dur: &Duration) -> String {
     // Duration = base * dots-factor * normal/actual; the recip encodes
     // base * normal/actual, dots stay symbolic.
-    let base = dur.base * Frac::new(dur.tuplet_normal as i64, dur.tuplet_actual as i64);
+    let base = dur.base
+        * Frac::new(
+            dur.tuplet_normal.max(1) as i64,
+            dur.tuplet_actual.max(1) as i64,
+        );
     let (num, den) = (*base.numer(), *base.denom());
-    let dots = ".".repeat(dur.dots as usize);
+    let dots = ".".repeat(dur.dots.min(crate::ir::duration::MAX_DOTS) as usize);
     if num == 2 && den == 1 {
         return format!("0{dots}"); // breve
     }
@@ -519,14 +573,14 @@ fn recip_str(dur: &Duration) -> String {
 /// Kern pitch: `c`=C4, `cc`=C5, `C`=C3 + `#`/`-` accidentals.
 fn pitch_str(pitch: &Pitch) -> String {
     let letter = format!("{:?}", pitch.step).to_ascii_lowercase();
-    let octave = pitch.octave;
+    let octave = pitch.octave.clamp(-2, 12);
     let mut s = if octave >= 4 {
         letter.repeat((octave - 3) as usize)
     } else {
         letter.to_ascii_uppercase().repeat((4 - octave) as usize)
     };
     let alter = if pitch.alter.is_integer() {
-        pitch.alter.to_integer()
+        pitch.alter.to_integer().clamp(-4, 4)
     } else {
         0 // ponytail: kern has no standard microtone spelling; round to natural
     };
@@ -539,6 +593,9 @@ fn pitch_str(pitch: &Pitch) -> String {
 }
 
 fn clef_str(clef: &Clef) -> String {
+    if clef.sign == ClefSign::Percussion {
+        return "X".to_string();
+    }
     let sign = match clef.sign {
         ClefSign::G => "G",
         ClefSign::F => "F",
@@ -572,7 +629,7 @@ fn time_str(t: &TimeSignature) -> String {
 mod tests {
     use super::*;
     use crate::adapters::humdrum_to_ir::HumdrumToIrAdapter;
-    use crate::adapters::{ToIrAdapter, ToMusicAdapter};
+    use crate::adapters::ToIrAdapter;
     use crate::ir::pitch::PitchStep;
 
     fn roundtrip(kern: &str) -> (Score, Score) {
@@ -670,17 +727,5 @@ mod tests {
                 .collect()
         };
         assert_eq!(durs(&before), durs(&after), "durations must survive");
-    }
-
-    #[test]
-    fn emits_from_music_document_too() {
-        let doc = HumdrumToIrAdapter::new()
-            .convert_str_to_music("**kern\n4c\n4d\n*-\n")
-            .unwrap();
-        let out = IrToHumdrumAdapter::new().convert_music(&doc).unwrap();
-        assert!(
-            out.contains("**kern") && out.contains("4c") && out.contains("*-"),
-            "{out}"
-        );
     }
 }

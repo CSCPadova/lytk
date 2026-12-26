@@ -40,6 +40,21 @@ impl Default for KeySignature {
 }
 
 impl KeySignature {
+    /// Per-letter (C..B, indexed 0..7) semitone alterations for `fifths`
+    /// sharps (> 0) or flats (< 0).
+    pub(crate) fn letter_alters(fifths: i32) -> [i32; 7] {
+        const SHARPS: [usize; 7] = [3, 0, 4, 1, 5, 2, 6]; // F C G D A E B
+        let mut key = [0i32; 7];
+        for k in 0..fifths.unsigned_abs() as usize {
+            if fifths > 0 {
+                key[SHARPS[k % 7]] += 1;
+            } else {
+                key[SHARPS[6 - k % 7]] -= 1;
+            }
+        }
+        key
+    }
+
     /// The key's tonic as a step and its alteration in semitones: D for
     /// two sharps in major, B in minor, E in dorian. A mode can reach past
     /// the major keys (G♯ minor is 8 fifths up, F♭ lydian 8 down).
@@ -232,6 +247,16 @@ pub enum ClefSign {
 }
 
 impl ClefSign {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::G => "G",
+            Self::F => "F",
+            Self::C => "C",
+            Self::Percussion => "percussion",
+            Self::Tab => "TAB",
+        }
+    }
+
     pub fn from_str_loose(s: &str) -> Self {
         match s.to_uppercase().as_str() {
             "G" => Self::G,
@@ -268,11 +293,12 @@ impl Transpose {
     /// whole octaves in `octave_change`: ABC's `transpose=` says no more.
     pub fn from_semitones(n: i32) -> Self {
         const DIATONIC: [i32; 12] = [0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6];
-        let (octaves, rest) = (n.abs() / 12, n.abs() % 12);
+        let mag = n.unsigned_abs();
+        let (octaves, rest) = ((mag / 12).min(127) as i32, (mag % 12) as usize);
         let sign = n.signum();
         Transpose {
-            diatonic: (sign * DIATONIC[rest as usize]) as i8,
-            chromatic: (sign * rest) as i8,
+            diatonic: (sign * DIATONIC[rest]) as i8,
+            chromatic: (sign * rest as i32) as i8,
             octave_change: (sign * octaves).clamp(-127, 127) as i8,
         }
     }
